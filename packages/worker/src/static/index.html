@@ -213,6 +213,10 @@
 						onclick="testHTTPManipulation()">
 						🔄 HTTP Tests
 					</button>
+					<button type="button" id="openRedirectBtn" class="btn btn-outline-danger btn-sm"
+						onclick="testOpenRedirect()" title="Probe /%2fevil.com style open redirects">
+						↪️ Open Redirect
+					</button>
 					<button type="button" id="batchTestBtn" class="btn btn-outline-success btn-sm"
 						onclick="showBatchModal()">
 						📋 Batch Test
@@ -292,8 +296,16 @@
 						<button type="button" class="btn btn-outline-danger btn-sm" onclick="exportResults('pdf')">
 							Report
 						</button>
+						<button type="button" class="btn btn-outline-secondary btn-sm" onclick="exportResults('sarif')"
+							title="SARIF 2.1.0 for GitHub Code Scanning and other SAST dashboards">
+							SARIF
+						</button>
 						<button type="button" class="btn btn-outline-info btn-sm" onclick="showAnalytics()">
 							Analytics
+						</button>
+						<button type="button" id="retestBtn" class="btn btn-outline-warning btn-sm" style="display: none" onclick="retestOpenFindings()"
+							title="After deploying fixes or virtual patches: replay only the findings that got past the WAF and see which are now closed">
+							🔁 Retest open findings (<span id="retestCount"></span>)
 						</button>
 					</div>
 					<div class="form-check mb-0">
@@ -439,6 +451,11 @@
 						Host header and TLS stay correct) but resolve it to this IP, to test whether the
 						origin is exposed and reachable past the WAF. Public IPs only.
 					</small>
+					<button type="button" id="findOriginBtn" class="btn btn-outline-secondary btn-sm mt-2" onclick="findOriginIps()"
+						title="Looks for IPs that serve this domain directly: Certificate Transparency, common origin host names, MX and SPF records">
+						🔎 Find origin IPs
+					</button>
+					<div id="originDiscoveryResults" class="mt-2" aria-live="polite"></div>
 				</div>
 
 				<!-- Custom Headers -->
@@ -556,10 +573,15 @@
 						onclick="stopBatchTest()">
 						⏹️ Stop Test
 					</button>
-					<button type="button" id="exportBatchBtn" class="btn btn-outline-primary" style="display: none"
-						onclick="exportBatchResults()">
-						📊 Export Results
-					</button>
+					<div id="exportBatchBtn" class="btn-group" role="group" aria-label="Export batch results" style="display: none">
+						<button type="button" class="btn btn-outline-primary" onclick="exportBatchResults('json')">
+							📊 Export JSON
+						</button>
+						<button type="button" class="btn btn-outline-secondary" onclick="exportBatchResults('sarif')"
+							title="One SARIF 2.1.0 file, one run per target">
+							SARIF
+						</button>
+					</div>
 				</div>
 			</div>
 		</div>
@@ -825,6 +847,8 @@
 	</div>
 
 	<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
+	<script src="retest.js"></script>
+	<script src="origin-discovery.js"></script>
 	<script src="main.js"></script>
 </body>
 

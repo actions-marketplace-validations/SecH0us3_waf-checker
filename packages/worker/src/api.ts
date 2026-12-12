@@ -1,6 +1,11 @@
+import { parsePaddingFlags } from './request-flags';
+import { parseOnlyTests } from './only-tests';
+import { handleOriginDiscover, normalizeDiscoveryDomain } from './handlers/origin-discover';
 import { handleApiCheckFiltered, handleApiCheckWithEnvelope } from './handlers/check';
 import { handleWAFDetection } from './handlers/waf-detect';
 import { handleHTTPManipulation } from './handlers/http-manip';
+import { handleSarifReport } from './handlers/report';
+import { handleOpenRedirect } from './handlers/open-redirect';
 import {
 	isValidTargetUrl,
 	isValidOriginIp,
@@ -101,6 +106,33 @@ export default {
 			if (url && !isValidTargetUrl(url)) return new Response(JSON.stringify({ error: 'Invalid URL or restricted IP' }), { status: 400 });
 			return await handleWAFDetection(request);
 		}
+		if (urlObj.pathname === '/api/origin-discover') {
+			const raw = urlObj.searchParams.get('domain');
+			if (!raw) return new Response(JSON.stringify({ error: 'Missing domain parameter' }), { status: 400 });
+			const domain = normalizeDiscoveryDomain(raw);
+			if (!domain) return new Response(JSON.stringify({ error: 'Invalid domain or restricted target' }), { status: 400 });
+			if (isSelfScan(domain)) {
+				return new Response(JSON.stringify({ error: 'self-scan refused', code: 'SELF_SCAN_REFUSED' }), {
+					status: 422,
+					headers: { 'content-type': 'application/json; charset=UTF-8' },
+				});
+			}
+			return await handleOriginDiscover(request, env, domain);
+		}
+		if (urlObj.pathname === '/api/open-redirect') {
+			const url = urlObj.searchParams.get('url');
+			if (!url) return new Response(JSON.stringify({ error: 'Missing url parameter' }), { status: 400 });
+			if (!isValidTargetUrl(url.replace(/\{PAYLOAD\}/g, ''))) {
+				return new Response(JSON.stringify({ error: 'Invalid URL or restricted IP' }), { status: 400 });
+			}
+			if (isSelfScan(url)) {
+				return new Response(JSON.stringify({ error: 'self-scan refused', code: 'SELF_SCAN_REFUSED' }), {
+					status: 422,
+					headers: { 'content-type': 'application/json; charset=UTF-8' },
+				});
+			}
+			return await handleOpenRedirect(request);
+		}
 		if (urlObj.pathname === '/api/check') {
 			const url = urlObj.searchParams.get('url');
 			if (!url) return new Response('Missing url param', { status: 400 });
@@ -139,6 +171,7 @@ export default {
 			let bodyDetectedWAF: string | undefined = undefined;
 			let bodyBaseline: any = undefined;
 			let bodyOriginIp: string | undefined = undefined;
+			let onlyTests: Set<string> | undefined = undefined;
 			if (request.method === 'POST') {
 				try {
 					const body: any = await request.json();
@@ -156,6 +189,17 @@ export default {
 					}
 					if (body && typeof body.originIp === 'string') {
 						bodyOriginIp = body.originIp;
+					}
+					if (body && body.onlyTests !== undefined) {
+						// Retest: run only these tests (scanTestKey values from an earlier scan).
+						const parsed = parseOnlyTests(body.onlyTests);
+						if (typeof parsed === 'string') {
+							return new Response(JSON.stringify({ error: parsed }), {
+								status: 400,
+								headers: { 'content-type': 'application/json; charset=UTF-8' },
+							});
+						}
+						onlyTests = parsed;
 					}
 				} catch (e) {
 					console.error('Error parsing request body:', e);
@@ -184,8 +228,7 @@ export default {
 			const autoDetectWAF = urlObj.searchParams.get('autoDetectWAF') === '1';
 			const useEncodingVariations = urlObj.searchParams.get('useEncodingVariations') === '1';
 			const enableHTTPManipulation = urlObj.searchParams.get('httpManipulation') === '1';
-			const enablePadding = urlObj.searchParams.get('enablePadding') === '1' || Boolean(urlObj.searchParams.get('paddingSize'));
-			const paddingSize = urlObj.searchParams.get('paddingSize') || '16kb';
+			const { enablePadding, paddingSize } = parsePaddingFlags(urlObj.searchParams);
 			// Legitimate-User-Agent & Trusted-IP-Header bypass tests. Opt-in at the raw
 			// API; the UI/CLI enable them and pass spoofUserAgent=1 / spoofIpHeaders=1.
 			const spoofUserAgents = urlObj.searchParams.get('spoofUserAgent') === '1';
@@ -241,6 +284,7 @@ export default {
 					calibrateBaseline,
 					concurrency,
 					originIpOverride,
+					...(onlyTests ? { onlyTests } : {}),
 				},
 			);
 
@@ -366,6 +410,9 @@ export default {
 				}),
 				{ headers: { 'content-type': 'application/json; charset=UTF-8' } },
 			);
+		}
+		if (urlObj.pathname === '/api/report/sarif') {
+			return await handleSarifReport(request);
 		}
 		if (urlObj.pathname === '/api/http-manipulation') {
 			return await handleHTTPManipulation(request);

@@ -1,4 +1,6 @@
-import { BaselineProfile } from '../baseline';
+import { BaselineProfile, BaselineNote, isBaselineInconclusive } from '../baseline';
+import type { FindingSeverity } from './severity';
+import { countBySeverity } from './severity';
 
 export interface AuditResultItem {
 	category: string;
@@ -13,10 +15,10 @@ export interface AuditResultItem {
 	bypassTechnique?: string;
 	/** Did the WAF stop this request before it reached the origin? */
 	blocked?: boolean;
-	/** Coarse outcome: 'blocked' by WAF, 'passed' without leak (404/5xx), or 'exposed' with resource leak */
-	verdict?: 'blocked' | 'passed' | 'exposed';
-	/** Explanation when baseline calibration adjusted the verdict (e.g. 'origin_blocked' or 'custom_block_page') */
-	baselineNote?: 'origin_blocked' | 'custom_block_page';
+	/** Coarse outcome: 'blocked' by WAF, 'challenge' (bot-management CAPTCHA/JS interstitial), 'passed' without leak (404/5xx), or 'exposed' with resource leak */
+	verdict?: 'blocked' | 'challenge' | 'passed' | 'exposed';
+	/** Explanation when baseline calibration adjusted the verdict ('origin_blocked', 'custom_block_page' or 'challenged_on_benign') */
+	baselineNote?: BaselineNote;
 	/** Error category if request failed (e.g. 'timeout', 'network_error') */
 	error?: string | null;
 	/**
@@ -32,6 +34,15 @@ export interface AuditResultItem {
 	 * headers (X-Forwarded-For, X-Real-IP, ...) bypassed the block.
 	 */
 	ipHeaderBypass?: IpHeaderBypassInfo;
+	/**
+	 * Set when the response sent the client to evil.com (3xx Location or Refresh),
+	 * e.g. the Open Redirect path probe `/%2fevil.com` answered with `Location: //evil.com`.
+	 */
+	openRedirect?: { location: string; target: string; via: 'location' | 'refresh' };
+	/** Set on findings only (see scoreFinding): how urgent this result is to fix. */
+	severity?: FindingSeverity;
+	/** 0-10 score behind `severity` (GitHub code-scanning scale). */
+	severityScore?: number;
 }
 
 /** A single legitimate identity that turned a blocked request into a non-blocked one. */
@@ -95,6 +106,8 @@ import { ReverseEngineeringReport } from '../reverse-engineering/types';
 export interface AuditReportStats {
 	total: number;
 	blocked: number;
+	/** Subset of `blocked` that were stopped by an interactive challenge (CAPTCHA/JS) rather than an outright deny. */
+	challenged: number;
 	bypassed: number;
 	errors: number;
 	other: number;
@@ -104,10 +117,13 @@ export interface AuditReportStats {
 	targetUrl?: string;
 	timestamp?: string;
 	reverseEngineering?: ReverseEngineeringReport;
+	/** Findings per severity (see scoreFinding). */
+	findingsBySeverity?: Record<FindingSeverity, number>;
 }
 
 export function calculateAuditStats(results: AuditResultItem[], targetUrl?: string): AuditReportStats {
 	let blocked = 0;
+	let challenged = 0;
 	let bypassed = 0;
 	let errors = 0;
 	let other = 0;
@@ -117,9 +133,14 @@ export function calculateAuditStats(results: AuditResultItem[], targetUrl?: stri
 		if (r.wafType && r.wafType !== 'Unknown') {
 			detectedWAF = r.wafType;
 		}
-		if (r.blocked === true) {
+		if (r.verdict === 'challenge') {
+			// A challenge stops the automated request, so it counts toward protection,
+			// but is tracked separately as it is a bypassable (challenge-based) mitigation.
 			blocked++;
-		} else if (r.blocked === false && r.baselineNote === 'origin_blocked') {
+			challenged++;
+		} else if (r.blocked === true) {
+			blocked++;
+		} else if (r.blocked === false && isBaselineInconclusive(r)) {
 			other++;
 		} else if (r.status === 403 || r.status === '403' || r.status === 'BLOCKED') {
 			blocked++;
@@ -138,6 +159,7 @@ export function calculateAuditStats(results: AuditResultItem[], targetUrl?: stri
 	return {
 		total,
 		blocked,
+		challenged,
 		bypassed,
 		errors,
 		other,
@@ -145,5 +167,6 @@ export function calculateAuditStats(results: AuditResultItem[], targetUrl?: stri
 		detectedWAF,
 		targetUrl,
 		timestamp: new Date().toISOString(),
+		findingsBySeverity: countBySeverity(results),
 	};
 }

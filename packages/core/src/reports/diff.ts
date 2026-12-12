@@ -11,6 +11,7 @@
  */
 
 import { AuditResultItem, AuditReportStats } from './types';
+import { isBaselineInconclusive } from '../baseline';
 
 /**
  * Normalized outcome of a single payload test, derived from the richer
@@ -69,9 +70,12 @@ export interface ScanDiff {
 export function classifyScanStatus(item: AuditResultItem): ScanStatus {
 	if (item.error) return 'inconclusive';
 	// Origin returned the block itself — not a WAF verdict, so not comparable.
-	if (item.baselineNote === 'origin_blocked') return 'inconclusive';
+	if (isBaselineInconclusive(item)) return 'inconclusive';
 
 	if (item.verdict === 'blocked') return 'blocked';
+	// A bot-management challenge is a protected outcome: group it with 'blocked' so
+	// a block⇄challenge shift is not flagged as a regression, while challenge→leak is.
+	if (item.verdict === 'challenge') return 'blocked';
 	if (item.verdict === 'exposed') return 'exposed';
 	if (item.verdict === 'passed') return 'passed';
 
@@ -93,7 +97,12 @@ const KEY_SEP = '\u0000';
  * collide with its plain form).
  */
 export function scanResultKey(item: AuditResultItem): string {
-	return [item.category, item.method, item.bypassTechnique ?? '', item.payload].join(KEY_SEP);
+	return scanTestKey(item.category, item.method, item.bypassTechnique, item.payload);
+}
+
+/** {@link scanResultKey} from its parts, for code that plans a test before it has a result. */
+export function scanTestKey(category: string, method: string, bypassTechnique: string | undefined, payload: string): string {
+	return [category, method, bypassTechnique ?? '', payload].join(KEY_SEP);
 }
 
 function toEntry(item: AuditResultItem, from: ScanStatus | undefined, to: ScanStatus | undefined): ScanDiffEntry {

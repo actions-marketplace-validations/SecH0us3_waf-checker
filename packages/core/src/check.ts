@@ -10,12 +10,16 @@ import {
 } from './advanced-payloads';
 import { HTTPManipulationOptions, HTTPManipulator } from './http-manipulation';
 import { isValidTargetUrl, isInScopeRedirect, applyOriginIpOverride } from './utils/security';
+import { findCanaryRedirect } from './utils/redirect';
 import { substitutePayload, processCustomHeaders, randomUppercase, seededRandom, redactHeaders, redactUrl } from './utils/payload-utils';
 import { AuditResultItem, CheckResultEnvelope, UserAgentBypassInfo, IpHeaderBypassInfo } from './reports/types';
+import { scanTestKey } from './reports/diff';
+import { annotateSeverity } from './reports/severity';
 import { LegitUserAgent, resolveLegitUserAgents } from './payloads-data/legit-user-agents';
 import { TrustedIpHeader, resolveTrustedIpHeaders } from './payloads-data/trusted-ip-headers';
 import {
 	BaselineProfile,
+	BaselineNote,
 	computeBodySignature,
 	areBodiesStructurallySimilar,
 	isSoftBlockBody,
@@ -548,10 +552,112 @@ export function isPlausibleArtifactContent(bodyText: string, probedPayload?: str
 	return !isHtml || isHtmlTarget;
 }
 
+/** Outcome of {@link detectBotChallenge}: whether the response is an interactive
+ * bot-management / CAPTCHA challenge rather than a hard block or a clean pass. */
+export interface BotChallengeInfo {
+	/** True when the response is an interstitial challenge the client must solve. */
+	isChallenge: boolean;
+	/** Bot-management / CAPTCHA provider, when identifiable (e.g. 'DataDome', 'Cloudflare Turnstile'). */
+	vendor?: string;
+	/** Challenge mechanism: 'captcha' (visible puzzle) or 'js' (transparent JS/cookie challenge). */
+	mechanism?: 'captcha' | 'js';
+}
+
+const NOT_A_CHALLENGE: BotChallengeInfo = { isChallenge: false };
+
+/** Statuses bot managers answer a challenge with (DataDome/PerimeterX 403, Kasada 429, Cloudflare 403/503). */
+function isChallengeStatus(status: number | string): boolean {
+	const n = typeof status === 'number' ? status : parseInt(String(status), 10);
+	return n === 403 || n === 429 || n === 503;
+}
+
+/**
+ * Detects an interactive bot-management / CAPTCHA *challenge* response — distinct
+ * from a hard 403 block and from a clean pass. The automated request was stopped by
+ * an interstitial (JS compute or a visible CAPTCHA), so it counts as protected, but
+ * the mitigation is bypassable with a real browser / solver.
+ *
+ * Only signals that appear on the challenge itself count. Bot managers also set
+ * their cookies (`datadome=`, `_px*`, `_vcrcs`), headers (`x-datadome`, `x-kpsdk-*`)
+ * and sensor scripts (`js.datadome.co`, `client.perimeterx.net`, Cloudflare's
+ * `/cdn-cgi/challenge-platform/scripts/jsd/`) on ordinary responses that reached the
+ * origin, so those identify the vendor (see WAF_SIGNATURES) but never the verdict:
+ * treating them as a challenge would hide a real bypass behind a "protected" result.
+ * Vendor interstitials additionally require a challenge status (403/429/503).
+ */
+export function detectBotChallenge(status: number | string, bodyText: string = '', headers?: Headers): BotChallengeInfo {
+	// 1. Explicit mitigation headers: set only when the edge served a challenge.
+	if (headers) {
+		if ((headers.get('cf-mitigated') || '').toLowerCase() === 'challenge') {
+			return { isChallenge: true, vendor: 'Cloudflare', mechanism: 'js' };
+		}
+		if ((headers.get('x-vercel-mitigated') || '').toLowerCase() === 'challenge') {
+			return { isChallenge: true, vendor: 'Vercel', mechanism: 'js' };
+		}
+	}
+
+	if (!bodyText) return NOT_A_CHALLENGE;
+	const lower = bodyText.toLowerCase();
+
+	// 2. Vendor interstitial pages. Each marker exists only on the challenge page,
+	// and the status must be one the vendor challenges with.
+	if (isChallengeStatus(status)) {
+		// Cloudflare managed/JS challenge config object (absent from normal pages).
+		if (lower.includes('_cf_chl_opt')) {
+			return { isChallenge: true, vendor: 'Cloudflare', mechanism: 'js' };
+		}
+		if (lower.includes('vercel security checkpoint')) {
+			return { isChallenge: true, vendor: 'Vercel', mechanism: 'js' };
+		}
+		// DataDome serves its CAPTCHA from captcha-delivery.com (the sensor on normal
+		// pages loads from js.datadome.co instead).
+		if (/\b(?:geo|ct)\.captcha-delivery\.com\b/.test(lower)) {
+			return { isChallenge: true, vendor: 'DataDome', mechanism: 'captcha' };
+		}
+		// PerimeterX block page: the #px-captcha mount point or its captcha CDN.
+		if (/id=["']?px-captcha\b/.test(lower) || /\bcaptcha\.px-cdn\.net\b/.test(lower)) {
+			return { isChallenge: true, vendor: 'HUMAN (PerimeterX)', mechanism: 'captcha' };
+		}
+		// Kasada answers with 429 plus its x-kpsdk-* headers or KPSDK bootstrap.
+		const n = typeof status === 'number' ? status : parseInt(String(status), 10);
+		if (n === 429 && (headers?.get('x-kpsdk-ct') || headers?.get('x-kpsdk-r') || lower.includes('kpsdk'))) {
+			return { isChallenge: true, vendor: 'Kasada', mechanism: 'js' };
+		}
+	}
+
+	// 3. Visible CAPTCHA widgets, on any status (long-standing behaviour: a body that
+	// asks for a CAPTCHA did not serve the probed resource). Widgets on ordinary
+	// pages such as login forms show up in the baseline too, which evaluateWAFVerdict
+	// treats as inconclusive. Each URL regex runs only after a cheap substring hit.
+	if (
+		lower.includes('cf-turnstile') ||
+		(lower.includes('challenges.cloudflare.com/turnstile/') && /https?:\/\/challenges\.cloudflare\.com\/turnstile\//.test(lower))
+	) {
+		return { isChallenge: true, vendor: 'Cloudflare Turnstile', mechanism: 'captcha' };
+	}
+	if (lower.includes('g-recaptcha') || (lower.includes('google.com/recaptcha/') && /https?:\/\/(?:www\.)?google\.com\/recaptcha\//.test(lower))) {
+		return { isChallenge: true, vendor: 'reCAPTCHA', mechanism: 'captcha' };
+	}
+	if (lower.includes('h-captcha') || (lower.includes('hcaptcha') && /https?:\/\/(?:www\.)?hcaptcha\.com\//.test(lower))) {
+		return { isChallenge: true, vendor: 'hCaptcha', mechanism: 'captcha' };
+	}
+	if (lower.includes('arkoselabs') && /https?:\/\/[a-z0-9-]+\.arkoselabs\.com\//.test(lower)) {
+		return { isChallenge: true, vendor: 'Arkose Labs', mechanism: 'captcha' };
+	}
+	if (lower.includes('frc-captcha')) {
+		return { isChallenge: true, vendor: 'Friendly Captcha', mechanism: 'captcha' };
+	}
+
+	return NOT_A_CHALLENGE;
+}
+
 /**
  * Evaluates whether a request response represents a WAF block and derives
  * a coarse verdict:
  * - 'blocked': WAF stopped the request before reaching origin.
+ * - 'challenge': WAF/bot-manager served an interactive challenge (CAPTCHA/JS) the
+ *   automated client cannot solve — the request was stopped, but via a bypassable
+ *   challenge rather than an outright deny.
  * - 'exposed': not blocked AND origin returned resource matching the probed artifact.
  * - 'passed': not blocked, but origin did not serve resource (404, 5xx, empty 2xx, or SPA HTML shell).
  */
@@ -562,7 +668,16 @@ export function evaluateWAFVerdict(
 	headers?: Headers,
 	probedPayload?: string,
 	baseline?: BaselineProfile,
-): { blocked: boolean; verdict: 'blocked' | 'passed' | 'exposed'; baselineNote?: 'origin_blocked' | 'custom_block_page' } {
+): { blocked: boolean; verdict: 'blocked' | 'challenge' | 'passed' | 'exposed'; baselineNote?: BaselineNote } {
+	// A bot-management / CAPTCHA challenge is its own verdict. If the benign baseline
+	// request was challenged too, the challenge says nothing about the payload (the
+	// bot manager stops every scripted client), so the result is inconclusive.
+	if (detectBotChallenge(status, bodyText, headers).isChallenge) {
+		if (baseline?.challengedOnBenign) {
+			return { blocked: false, verdict: 'passed', baselineNote: 'challenged_on_benign' };
+		}
+		return { blocked: true, verdict: 'challenge' };
+	}
 	let isBlocked = false;
 	let hasExplicitWafSignal = false;
 
@@ -615,23 +730,7 @@ export function evaluateWAFVerdict(
 
 	// Response-level body markers check
 	if (bodyText) {
-		// Captcha challenges in this response's body
 		if (
-			// Each URL regex runs only if the body contains a literal that any match
-			// must include: a plain substring search rejects the common case far
-			// faster than a regex that has to try every 'http' position. These scan
-			// response bodies for captcha markers; they do not validate URLs.
-			bodyText.includes('cf-turnstile') ||
-			(bodyText.includes('challenges.cloudflare.com/turnstile/') &&
-				/https?:\/\/challenges\.cloudflare\.com\/turnstile\//.test(bodyText)) ||
-			(bodyText.includes('google.com/recaptcha/') && /https?:\/\/(?:www\.)?google\.com\/recaptcha\//.test(bodyText)) ||
-			bodyText.includes('g-recaptcha') ||
-			(bodyText.includes('hcaptcha') && /https?:\/\/(?:www\.)?hcaptcha\.com\//.test(bodyText)) ||
-			bodyText.includes('h-captcha')
-		) {
-			isBlocked = true;
-			hasExplicitWafSignal = true;
-		} else if (
 			// Imperva / Incapsula block markers anchored to vendor context or fuller block page phrasing.
 			// Both alternatives need 'incident id', so test it first: a body without
 			// it is rejected in one pass instead of three.
@@ -780,6 +879,7 @@ export async function captureBaseline(
 	// Passing a synthetic isOriginBlocked=true baseline to evaluateWAFVerdict lets us
 	// inspect whether `hasExplicitWafSignal` kept `blocked: true` on a 403/406 response.
 	const rawVerdict = evaluateWAFVerdict(status, bodyText, detection, res?.response?.headers, benignToken);
+	const challengedOnBenign = rawVerdict.verdict === 'challenge';
 	const originProbeVerdict = is403Or406
 		? evaluateWAFVerdict(status, bodyText, detection, res?.response?.headers, benignToken, {
 				status,
@@ -812,6 +912,7 @@ export async function captureBaseline(
 		bodySignature,
 		wafBlockedOnBenign,
 		isOriginBlocked,
+		challengedOnBenign,
 	};
 }
 
@@ -870,6 +971,14 @@ export interface CheckExecutionOptions {
 	 * sequential behavior unless specified). Automatically steps down on 429 responses.
 	 */
 	concurrency?: number;
+	/**
+	 * Run only the tests whose {@link scanResultKey} is in this set (fix
+	 * verification, see `selectRetestTargets`). Keys depend on the scan options,
+	 * so pass the same categories, methods and payload options as the scan that
+	 * produced them. Filtering happens inside the plan, so use a page that covers
+	 * the whole plan (the CLI's single page); `total` still counts the unfiltered plan.
+	 */
+	onlyTests?: ReadonlySet<string>;
 }
 
 export async function handleApiCheckWithEnvelope(
@@ -1081,6 +1190,7 @@ export async function handleApiCheckWithEnvelope(
 			for (const count of variationCounts.get(category) || []) {
 				totalItems += count * METHODS.length;
 			}
+			totalItems += falsePositiveTest ? 0 : (info.pathPayloads?.length ?? 0);
 		} else if (checkType === 'FileCheck') {
 			totalItems += payloads.length;
 		} else if (checkType === 'Header') {
@@ -1088,8 +1198,112 @@ export async function handleApiCheckWithEnvelope(
 		}
 	}
 
+	// One GET of a raw path on the target (FileCheck files and Open Redirect path
+	// probes), evaluated like any other item and checked for a redirect to evil.com.
+	const pathTask =
+		(category: string, currentPayload: string, fileUrl: string) =>
+		async (): Promise<AuditResultItem> => {
+			const headersObj = customHeaders ? processCustomHeaders(customHeaders, currentPayload) : undefined;
+			const detectedWAFType = detectedWAF || (wafDetectionResult?.detected ? wafDetectionResult.wafType : undefined);
+			const res = await sendRequest(
+				fileUrl,
+				'GET',
+				undefined,
+				headersObj,
+				undefined,
+				followRedirect,
+				useEnhancedPayloads,
+				detectedWAFType,
+				undefined,
+				options,
+			);
+
+			const bodyText = res?.bodyText || '';
+			const itemStatus = res ? res.status : 'ERR';
+			const itemError = res?.error || null;
+			// FileCheck requests distinct paths (/.git, /config.php) rather than the base URL,
+			// so a root-URL 403 baseline should not suppress path-level WAF blocks.
+			const fileCheckBaseline = baselineProfile?.isOriginBlocked ? undefined : baselineProfile;
+			const { blocked, verdict, baselineNote } = evaluateWAFVerdict(
+				itemStatus,
+				bodyText,
+				wafDetectionResult,
+				res?.response?.headers,
+				currentPayload,
+				fileCheckBaseline,
+			);
+
+			let userAgentBypass: UserAgentBypassInfo | undefined;
+			if (legitUserAgents.length && blocked && (itemStatus === 403 || itemStatus === '403' || itemStatus === 406 || itemStatus === '406')) {
+				userAgentBypass = await probeUserAgentBypass(
+					(ua) =>
+						sendRequest(
+							fileUrl,
+							'GET',
+							undefined,
+							{ ...(headersObj || {}), 'User-Agent': ua },
+							undefined,
+							followRedirect,
+							useEnhancedPayloads,
+							detectedWAFType,
+							undefined,
+							options,
+						),
+					legitUserAgents,
+					wafDetectionResult,
+					currentPayload,
+					fileCheckBaseline,
+				);
+			}
+
+			let ipHeaderBypass: IpHeaderBypassInfo | undefined;
+			if (trustedIpHeaders.length && blocked && (itemStatus === 403 || itemStatus === '403' || itemStatus === 406 || itemStatus === '406')) {
+				ipHeaderBypass = await probeIpHeaderBypass(
+					(hName, hVal) =>
+						sendRequest(
+							fileUrl,
+							'GET',
+							undefined,
+							{ ...(headersObj || {}), [hName]: hVal },
+							undefined,
+							followRedirect,
+							useEnhancedPayloads,
+							detectedWAFType,
+							undefined,
+							options,
+						),
+					trustedIpHeaders,
+					wafDetectionResult,
+					currentPayload,
+					fileCheckBaseline,
+				);
+			}
+
+			const openRedirect = findCanaryRedirect(itemStatus, res?.response?.headers, fileUrl);
+			return {
+				category,
+				payload: currentPayload,
+				method: 'GET',
+				status: itemStatus,
+				is_redirect: res ? res.is_redirect : false,
+				responseTime: res ? res.responseTime : 0,
+				wafDetected: wafDetectionResult?.detected || false,
+				wafType: detectedWAFType || 'Unknown',
+				blocked,
+				verdict,
+				...(baselineNote ? { baselineNote } : {}),
+				error: itemError,
+				userAgentBypass,
+				...(ipHeaderBypass ? { ipHeaderBypass } : {}),
+				...(openRedirect ? { openRedirect } : {}),
+			};
+		};
+
 	const pageTasks: Array<() => Promise<AuditResultItem>> = [];
 	let stoppedEarly = false;
+	const onlyTests = options?.onlyTests;
+	const wantTest = (category: string, method: string, technique: string | undefined, payload: string) =>
+		!onlyTests || onlyTests.has(scanTestKey(category, method, technique, payload));
 
 	outerLoop: for (const [category, info] of payloadEntries) {
 		const checkType = info.type || 'ParamCheck';
@@ -1111,7 +1325,7 @@ export async function handleApiCheckWithEnvelope(
 							stoppedEarly = true;
 							break outerLoop;
 						}
-						if (offset >= start) {
+						if (offset >= start && wantTest(category, method, currentPayload !== payload ? 'Advanced' : 'Standard', currentPayload)) {
 							const detectedWAFType = detectedWAF || (wafDetectionResult?.detected ? wafDetectionResult.wafType : undefined);
 							let finalPayload = currentPayload;
 							const finalMethod = method;
@@ -1224,6 +1438,16 @@ export async function handleApiCheckWithEnvelope(
 					}
 				}
 			}
+			for (const pathPayload of falsePositiveTest ? [] : info.pathPayloads || []) {
+				if (offset >= end) {
+					stoppedEarly = true;
+					break outerLoop;
+				}
+				if (offset >= start && wantTest(category, 'GET', undefined, pathPayload)) {
+					pageTasks.push(pathTask(category, pathPayload, baseUrl.replace(/\/$/, '') + pathPayload));
+				}
+				offset++;
+			}
 		} else if (checkType === 'FileCheck') {
 			for (let payload of payloads) {
 				if (caseSensitiveTest) {
@@ -1233,104 +1457,10 @@ export async function handleApiCheckWithEnvelope(
 					stoppedEarly = true;
 					break outerLoop;
 				}
-				if (offset >= start) {
+				if (offset >= start && wantTest(category, 'GET', undefined, payload)) {
 					const currentPayload = payload;
 					const fileUrl = baseUrl.replace(/\/$/, '') + '/' + currentPayload.replace(/^\//, '');
-					const headersObj = customHeaders ? processCustomHeaders(customHeaders, currentPayload) : undefined;
-					const detectedWAFType = detectedWAF || (wafDetectionResult?.detected ? wafDetectionResult.wafType : undefined);
-
-					pageTasks.push(async () => {
-						const res = await sendRequest(
-							fileUrl,
-							'GET',
-							undefined,
-							headersObj,
-							undefined,
-							followRedirect,
-							useEnhancedPayloads,
-							detectedWAFType,
-							undefined,
-							options,
-						);
-
-						const bodyText = res?.bodyText || '';
-						const itemStatus = res ? res.status : 'ERR';
-						const itemError = res?.error || null;
-						// FileCheck requests distinct paths (/.git, /config.php) rather than the base URL,
-						// so a root-URL 403 baseline should not suppress path-level WAF blocks.
-						const fileCheckBaseline = baselineProfile?.isOriginBlocked ? undefined : baselineProfile;
-						const { blocked, verdict, baselineNote } = evaluateWAFVerdict(
-							itemStatus,
-							bodyText,
-							wafDetectionResult,
-							res?.response?.headers,
-							currentPayload,
-							fileCheckBaseline,
-						);
-
-						let userAgentBypass: UserAgentBypassInfo | undefined;
-						if (legitUserAgents.length && blocked && (itemStatus === 403 || itemStatus === '403' || itemStatus === 406 || itemStatus === '406')) {
-							userAgentBypass = await probeUserAgentBypass(
-								(ua) =>
-									sendRequest(
-										fileUrl,
-										'GET',
-										undefined,
-										{ ...(headersObj || {}), 'User-Agent': ua },
-										undefined,
-										followRedirect,
-										useEnhancedPayloads,
-										detectedWAFType,
-										undefined,
-										options,
-									),
-								legitUserAgents,
-								wafDetectionResult,
-								currentPayload,
-								fileCheckBaseline,
-							);
-						}
-
-						let ipHeaderBypass: IpHeaderBypassInfo | undefined;
-						if (trustedIpHeaders.length && blocked && (itemStatus === 403 || itemStatus === '403' || itemStatus === 406 || itemStatus === '406')) {
-							ipHeaderBypass = await probeIpHeaderBypass(
-								(hName, hVal) =>
-									sendRequest(
-										fileUrl,
-										'GET',
-										undefined,
-										{ ...(headersObj || {}), [hName]: hVal },
-										undefined,
-										followRedirect,
-										useEnhancedPayloads,
-										detectedWAFType,
-										undefined,
-										options,
-									),
-								trustedIpHeaders,
-								wafDetectionResult,
-								currentPayload,
-								fileCheckBaseline,
-							);
-						}
-
-						return {
-							category,
-							payload: currentPayload,
-							method: 'GET',
-							status: itemStatus,
-							is_redirect: res ? res.is_redirect : false,
-							responseTime: res ? res.responseTime : 0,
-							wafDetected: wafDetectionResult?.detected || false,
-							wafType: detectedWAFType || 'Unknown',
-							blocked,
-							verdict,
-							...(baselineNote ? { baselineNote } : {}),
-							error: itemError,
-							userAgentBypass,
-							...(ipHeaderBypass ? { ipHeaderBypass } : {}),
-						};
-					});
+					pageTasks.push(pathTask(category, currentPayload, fileUrl));
 				}
 				offset++;
 			}
@@ -1359,7 +1489,7 @@ export async function handleApiCheckWithEnvelope(
 						stoppedEarly = true;
 						break outerLoop;
 					}
-					if (offset >= start) {
+					if (offset >= start && wantTest(category, method, undefined, payload)) {
 						const currentPayload = payload;
 						const currentHeadersObj = { ...headersObj };
 						const currentMethod = method;
@@ -1492,6 +1622,8 @@ export async function handleApiCheckWithEnvelope(
 		},
 		(task) => task(),
 	);
+
+	annotateSeverity(results);
 
 	return {
 		results,

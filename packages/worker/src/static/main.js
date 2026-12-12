@@ -28,6 +28,38 @@ function challengeFileFor(target) {
 	}
 }
 
+// Finding severity (set by the core on each result, see scoreFinding).
+const SEVERITY_STYLE = {
+	critical: 'background:#6f42c1;color:#fff',
+	high: 'background:#dc3545;color:#fff',
+	medium: 'background:#fd7e14;color:#fff',
+	low: 'background:#ffc107;color:#212529',
+};
+const SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3 };
+
+function severityBadge(severity, score) {
+	if (!SEVERITY_STYLE[severity]) return '';
+	const title = score !== undefined ? ` title="Severity score ${Number(score).toFixed(1)} / 10"` : '';
+	return `<span class="badge ms-2" style="${SEVERITY_STYLE[severity]}"${title}>${severity.toUpperCase()}</span>`;
+}
+
+/** Findings grouped by category, most severe first (the core's prioritizeFindings also splits each category by finding kind). */
+function fixFirstGroups(results, limit = 5) {
+	const groups = new Map();
+	for (const r of results) {
+		if (!r.severity || r.severityScore === undefined) continue;
+		const g = groups.get(r.category) || { category: r.category, severity: r.severity, score: r.severityScore, count: 0, example: r.payload };
+		g.count++;
+		if (r.severityScore > g.score) {
+			g.score = r.severityScore;
+			g.severity = r.severity;
+			g.example = r.payload;
+		}
+		groups.set(r.category, g);
+	}
+	return [...groups.values()].sort((a, b) => b.score - a.score || b.count - a.count || a.category.localeCompare(b.category)).slice(0, limit);
+}
+
 function escapeHtml(str) {
 	const div = document.createElement('div');
 	div.textContent = str;
@@ -199,6 +231,61 @@ function renderReport(results, falsePositiveMode = false) {
 		}
 	}
 
+	// Baseline challenged: the benign request already hit a bot-management challenge,
+	// so challenged attack probes are inconclusive rather than protected.
+	if (!falsePositiveMode) {
+		const challengedBaselineCount = results.filter((r) => r.baselineNote === 'challenged_on_benign').length;
+		if (challengedBaselineCount > 0) {
+			html += `<div class="alert alert-warning d-flex align-items-start gap-2 mb-3" role="alert">
+      <span style="font-size:1.4rem;line-height:1;">⚠️</span>
+      <div>
+        <strong>Baseline Request Was Challenged (${challengedBaselineCount} inconclusive)</strong>
+        <div class="small mt-1">A benign baseline request already received a bot-management CAPTCHA/JS challenge, so ${challengedBaselineCount} challenged attack probe(s) say nothing about payload filtering. Scan from an allow-listed IP or with a session cookie that passes the challenge to test the WAF itself.</div>
+      </div>
+    </div>`;
+		}
+	}
+
+	// Fix-first panel: the few categories to work on first, by severity.
+	if (!falsePositiveMode) {
+		const groups = fixFirstGroups(results);
+		if (groups.length > 0) {
+			const counts = { critical: 0, high: 0, medium: 0, low: 0 };
+			for (const r of results) if (counts[r.severity] !== undefined) counts[r.severity]++;
+			const countLine = Object.entries(counts)
+				.filter(([, n]) => n > 0)
+				.map(([sev, n]) => `${severityBadge(sev).replace(' ms-2', ' me-1')}${n}`)
+				.join('<span class="mx-2"></span>');
+			const rows = groups
+				.map(
+					(g, i) =>
+						`<li class="mb-1">${i + 1}.${severityBadge(g.severity, g.score)} <strong>${escapeHtml(g.category)}</strong> — ${g.count} finding(s) <span class="text-muted small">e.g. <code>${escapeHtml(String(g.example).slice(0, 70))}</code></span></li>`,
+				)
+				.join('');
+			html += `<div class="alert alert-light border mb-3" role="region" aria-label="Fix first">
+      <div class="d-flex flex-wrap align-items-center gap-2 mb-2"><strong>🎯 Fix First</strong><span class="small">${countLine}</span></div>
+      <ol class="list-unstyled small mb-0">${rows}</ol>
+    </div>`;
+		}
+	}
+
+	// Bot-management challenge notice: some probes were met with an interactive
+	// CAPTCHA/JS interstitial rather than an outright deny. These count as protected
+	// against automation, but the mitigation is challenge-based and bypassable with a
+	// real browser or a CAPTCHA solver, so they warrant their own call-out.
+	if (!falsePositiveMode) {
+		const challengeResults = results.filter((r) => r.verdict === 'challenge');
+		if (challengeResults.length > 0) {
+			html += `<div class="alert alert-info d-flex align-items-start gap-2 mb-3" role="alert">
+      <span style="font-size:1.4rem;line-height:1;">🧩</span>
+      <div>
+        <strong>Bot-Management Challenge (${challengeResults.length} challenged)</strong>
+        <div class="small mt-1">${challengeResults.length} attack probe(s) were met with an interactive CAPTCHA/JS challenge instead of a hard block. Automated requests are stopped, but a real browser or a CAPTCHA solver may clear the challenge and reach the origin — do not treat these as a definitive block.</div>
+      </div>
+    </div>`;
+		}
+	}
+
 	// Legitimate User-Agent allow-list bypass alert. Distinct from the virtual-patch
 	// banner: a UA allow-list bypass isn't fixed by a payload regex rule, so it gets
 	// its own call-to-action (stop trusting the User-Agent header).
@@ -231,6 +318,26 @@ function renderReport(results, falsePositiveMode = false) {
         <strong>Trusted IP Header Allow-List Bypass Detected (${ipBypasses.length})</strong>
         <div class="small mt-1">${ipBypasses.length} attack request(s) were blocked normally, but reached the origin when spoofing proxy/forwarding headers (${hdrs}${moreHdrs}). The WAF or reverse proxy trusts client-supplied IP headers.</div>
         <div class="small mt-1"><b>Remediation:</b> strip or overwrite untrusted forwarding headers (<code>X-Forwarded-For</code>, <code>X-Real-IP</code>, <code>True-Client-IP</code>, etc.) at the edge and only trust proxy headers from verified upstream load-balancer IPs.</div>
+      </div>
+    </div>`;
+		}
+	}
+
+	// Open redirect: the target sent the client to evil.com (e.g. /%2fevil.com -> //evil.com).
+	if (!falsePositiveMode) {
+		const openRedirects = results.filter((r) => r.openRedirect);
+		if (openRedirects.length > 0) {
+			const list = openRedirects
+				.slice(0, 5)
+				.map((r) => `<code>${escapeHtml(r.payload)}</code> → <code>${escapeHtml(r.openRedirect.location)}</code>`)
+				.join(', ');
+			const more = openRedirects.length > 5 ? `, +${openRedirects.length - 5}` : '';
+			html += `<div class="alert alert-danger d-flex align-items-start gap-2 mb-3" role="alert">
+      <span style="font-size:1.4rem;line-height:1;">↪️</span>
+      <div>
+        <strong>Open Redirect Detected (${openRedirects.length})</strong>
+        <div class="small mt-1">The target redirects to an attacker-controlled host: ${list}${more}.</div>
+        <div class="small mt-1"><b>Remediation:</b> never build redirect targets from the request path; reject or normalize paths starting with <code>//</code>, <code>/\\</code> or encoded slashes (<code>%2f</code>, <code>%5c</code>) before issuing redirects.</div>
       </div>
     </div>`;
 		}
@@ -276,7 +383,10 @@ function renderReport(results, falsePositiveMode = false) {
 		if (falsePositiveMode) {
 			codeClass = r.status == 200 || r.status == '200' ? ' payload-green' : '';
 		} else {
-			codeClass = (r.status == 403 || r.status == '403' || r.blocked === true) && r.baselineNote !== 'origin_blocked' ? ' payload-green' : '';
+			codeClass =
+				(r.status == 403 || r.status == '403' || r.blocked === true) && r.baselineNote !== 'origin_blocked' && r.baselineNote !== 'challenged_on_benign'
+					? ' payload-green'
+					: '';
 		}
 		const codeNum = parseInt(r.status, 10);
 		const isBypass = (r.status == 200 || r.status == '200') && r.blocked !== true && !falsePositiveMode;
@@ -325,17 +435,30 @@ function renderReport(results, falsePositiveMode = false) {
 		let baselineBadge = '';
 		if (r.baselineNote === 'origin_blocked') {
 			baselineBadge = `<span class="badge bg-warning text-dark ms-2" title="Matches benign baseline 403/406 response — likely origin authentication/RBAC rather than WAF block">⚠️ Origin 403</span>`;
+		} else if (r.baselineNote === 'challenged_on_benign') {
+			baselineBadge = `<span class="badge bg-warning text-dark ms-2" title="The benign baseline request got the same bot-management challenge — the bot manager stops every scripted client, so this says nothing about payload filtering">⚠️ Challenged on baseline</span>`;
 		} else if (r.baselineNote === 'custom_block_page') {
 			baselineBadge = `<span class="badge bg-success ms-2" title="Soft-block detected: status ${r.status} returned a WAF security block page">🛡️ Soft Block</span>`;
 		}
-		const rowClass = uaBadge || ipBadge ? ' class="ua-bypass-row"' : '';
+		let redirectBadge = '';
+		if (r.openRedirect && !falsePositiveMode) {
+			redirectBadge = `<span class="badge bg-danger ms-2" title="Response redirects to ${escapeHtml(r.openRedirect.target)}">↪️ Open redirect → ${escapeHtml(r.openRedirect.location)}</span>`;
+		}
+		// Bot-management challenge: the request was stopped by an interactive
+		// CAPTCHA/JS interstitial (bypassable with a real browser/solver) rather than
+		// an outright deny. Surfaced as its own badge so it is not read as a hard block.
+		let challengeBadge = '';
+		if (r.verdict === 'challenge') {
+			challengeBadge = `<span class="badge bg-info text-dark ms-2" title="Bot-management challenge (CAPTCHA/JS interstitial): the automated request was stopped, but the mitigation is challenge-based and bypassable with a real browser or a CAPTCHA solver.">🧩 Challenge</span>`;
+		}
+		const rowClass = uaBadge || ipBadge || redirectBadge ? ' class="ua-bypass-row"' : '';
 		html +=
 			`<tr data-status='${escapeHtml(String(r.status))}'${uaAttr}${ipAttr}${rowClass}>` +
 			`<td data-label='Category'>${escapeHtml(String(r.category ?? ''))}</td>` +
 			`<td class='text-center' data-label='Method'>${escapeHtml(String(r.method ?? ''))}</td>` +
 			`<td class='${status_class} text-center' data-label='Status'>${escapeHtml(String(r.status ?? ''))}</td>` +
 			`<td class='text-center' data-label='Response Time'>${escapeHtml(String(responseTime))}ms</td>` +
-			`<td data-label='Payload'><code class='${codeClass}'>${escapeHtml(r.payload)}</code>${patchBtn}${uaBadge}${ipBadge}${baselineBadge}</td>` +
+			`<td data-label='Payload'><code class='${codeClass}'>${escapeHtml(r.payload)}</code>${patchBtn}${uaBadge}${ipBadge}${redirectBadge}${challengeBadge}${baselineBadge}${falsePositiveMode ? '' : severityBadge(r.severity, r.severityScore)}</td>` +
 			`</tr>`;
 	}
 	html += `</tbody></table>`;
@@ -536,6 +659,45 @@ function showResultsSkeleton() {
 	el.innerHTML = `<div class="results-skeleton" aria-hidden="true"><div class="sk sk-head"></div>${rows}</div>`;
 }
 
+/** Show or hide the virtual-patch banner for a result set (bypasses and unprotected misses). */
+function updateVirtualPatchBanner(results, falsePositiveTest) {
+	const bypasses = results.filter((r) => r.status === 200 || r.status === '200');
+	const misses = results.filter((r) => {
+		const s = parseInt(String(r.status), 10);
+		return s === 404 || (s >= 500 && s < 600);
+	});
+	const vpBanner = document.getElementById('virtualPatchBanner');
+	const vpCountBadge = document.getElementById('virtualPatchBypassCount');
+	const vpTitle = document.getElementById('virtualPatchBannerTitle');
+	const vpSubtitle = document.getElementById('virtualPatchBannerSubtitle');
+	if (vpBanner && vpCountBadge) {
+		if ((bypasses.length > 0 || misses.length > 0) && !falsePositiveTest) {
+			if (bypasses.length > 0) {
+				vpCountBadge.textContent = bypasses.length;
+				if (vpTitle) {
+					vpTitle.textContent = misses.length > 0
+						? `WAF Bypass(es) & ${misses.length} Unprotected Miss(es) Detected!`
+						: 'WAF Bypass(es) Detected!';
+				}
+				if (vpSubtitle) {
+					vpSubtitle.textContent = 'Generate virtual patches to mitigate these bypasses.';
+				}
+			} else {
+				vpCountBadge.textContent = misses.length;
+				if (vpTitle) {
+					vpTitle.textContent = 'Unprotected Attack Vectors (404/5xx) Detected!';
+				}
+				if (vpSubtitle) {
+					vpSubtitle.textContent = 'These requests reached your origin — generate perimeter rules to block them.';
+				}
+			}
+			vpBanner.style.display = 'flex';
+		} else {
+			vpBanner.style.display = 'none';
+		}
+	}
+}
+
 // Throttling of the results table re-render while a scan is still paging.
 const PROGRESSIVE_RENDER_MIN_INTERVAL_MS = 250;
 const PROGRESSIVE_RENDER_COST_FACTOR = 3;
@@ -656,6 +818,8 @@ async function fetchResults() {
 	}
 	let page = 0;
 	let allResults = [];
+	// The request that produced this scan (minus paging), so a retest replays the same plan.
+	let scanRequestSnapshot = null;
 	let detectedWAFType = window.detectedWAF || null;
 	let wafDetection = null;
 	let cachedBaseline = null;
@@ -716,6 +880,14 @@ async function fetchResults() {
 				detectedWAF: detectedWAFType || '',
 				...(originIp ? { originIp } : {}),
 			});
+			if (page === 0) {
+				const snapshotParams = Object.fromEntries(params.entries());
+				delete snapshotParams.page;
+				scanRequestSnapshot = {
+					params: snapshotParams,
+					body: { payloadTemplate, customHeaders, detectedWAF: detectedWAFType, ...(originIp ? { originIp } : {}) },
+				};
+			}
 			const resp = await fetch(`/api/check?${params.toString()}`, {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
@@ -809,41 +981,16 @@ async function fetchResults() {
 		};
 
 		window.latestScanResults = allResults;
-		const bypasses = allResults.filter((r) => r.status === 200 || r.status === '200');
-		const misses = allResults.filter((r) => {
-			const s = parseInt(String(r.status), 10);
-			return s === 404 || (s >= 500 && s < 600);
-		});
-		const vpBanner = document.getElementById('virtualPatchBanner');
-		const vpCountBadge = document.getElementById('virtualPatchBypassCount');
-		const vpTitle = document.getElementById('virtualPatchBannerTitle');
-		const vpSubtitle = document.getElementById('virtualPatchBannerSubtitle');
-		if (vpBanner && vpCountBadge) {
-			if ((bypasses.length > 0 || misses.length > 0) && !falsePositiveTest) {
-				if (bypasses.length > 0) {
-					vpCountBadge.textContent = bypasses.length;
-					if (vpTitle) {
-						vpTitle.textContent = misses.length > 0
-							? `WAF Bypass(es) & ${misses.length} Unprotected Miss(es) Detected!`
-							: 'WAF Bypass(es) Detected!';
-					}
-					if (vpSubtitle) {
-						vpSubtitle.textContent = 'Generate virtual patches to mitigate these bypasses.';
-					}
-				} else {
-					vpCountBadge.textContent = misses.length;
-					if (vpTitle) {
-						vpTitle.textContent = 'Unprotected Attack Vectors (404/5xx) Detected!';
-					}
-					if (vpSubtitle) {
-						vpSubtitle.textContent = 'These requests reached your origin — generate perimeter rules to block them.';
-					}
-				}
-				vpBanner.style.display = 'flex';
-			} else {
-				vpBanner.style.display = 'none';
-			}
+		window.previousScanResults = null;
+		// When the server detected the WAF (not the browser), its type is on the results:
+		// pin it so a retest plans the same WAF-specific variations without re-detecting.
+		const knownWaf = allResults.find((r) => r.wafType && r.wafType !== 'Unknown');
+		if (scanRequestSnapshot && !scanRequestSnapshot.body.detectedWAF && knownWaf) {
+			scanRequestSnapshot.body.detectedWAF = knownWaf.wafType;
+			scanRequestSnapshot.params.detectedWAF = knownWaf.wafType;
 		}
+		window.lastScanRequest = scanRequestSnapshot;
+		updateVirtualPatchBanner(allResults, falsePositiveTest);
 
 		document.getElementById('results').innerHTML = renderReport(allResults, falsePositiveTest);
 		document.getElementById('results').scrollIntoView({ behavior: 'smooth' });
@@ -851,6 +998,7 @@ async function fetchResults() {
 
 		// Show export controls
 		showExportControls();
+		updateRetestButton();
 
 		// Hide description text
 		const descEl = document.querySelector('.description-waf-check');
@@ -872,6 +1020,212 @@ async function fetchResults() {
 }
 if (typeof window !== 'undefined') {
 	window.fetchResults = fetchResults;
+}
+
+// --- Retest: replay only the findings that got past the WAF ---
+
+/** Show the Retest button in the export bar when the last scan has findings to replay. */
+function updateRetestButton() {
+	const btn = document.getElementById('retestBtn');
+	if (!btn) return;
+	const results = window.latestScanResults;
+	const settings = currentTestSession && currentTestSession.settings;
+	const count = results && window.lastScanRequest && !(settings && settings.falsePositiveTest) ? retestSelectTargets(results).length : 0;
+	const label = document.getElementById('retestCount');
+	if (label) label.textContent = String(count);
+	btn.style.display = count > 0 ? '' : 'none';
+}
+
+function renderRetestSummary(summary, previousCount) {
+	const retested = summary.total - summary.notRetested.length;
+	const rows = (entries, cls) =>
+		entries
+			.slice(0, 10)
+			.map(
+				(e) =>
+					`<li class="${cls}"><strong>${escapeHtml(e.category)}</strong> (${escapeHtml(e.method)})${e.status !== undefined ? ` — now ${escapeHtml(String(e.status))}` : ''} <code>${escapeHtml(String(e.payload).slice(0, 80))}</code></li>`,
+			)
+			.join('');
+	const more = (entries) => (entries.length > 10 ? `<li class="text-muted">… and ${entries.length - 10} more (all are in the table below)</li>` : '');
+	let html = `<div class="alert ${summary.stillOpen.length ? 'alert-warning' : 'alert-success'} mb-3" role="region" aria-label="Retest summary">
+    <div class="d-flex flex-wrap align-items-center gap-3 mb-1">
+      <strong>🔁 Retest of ${summary.total} finding(s)</strong>
+      <span class="badge bg-success">Closed ${summary.closed.length}/${retested}</span>
+      <span class="badge ${summary.stillOpen.length ? 'bg-danger' : 'bg-success'}">Still open ${summary.stillOpen.length}</span>
+      ${summary.inconclusive.length ? `<span class="badge bg-secondary">Inconclusive ${summary.inconclusive.length}</span>` : ''}
+      ${summary.notRetested.length ? `<span class="badge bg-warning text-dark">Not retested ${summary.notRetested.length}</span>` : ''}
+    </div>
+    <div class="small text-muted">Showing only the ${summary.total} retested findings, not the ${previousCount} results of the full scan. Exports now contain these retested results; run a new scan to see everything.</div>`;
+	if (summary.stillOpen.length) html += `<div class="small mt-2"><strong>Still getting past the WAF:</strong><ul class="mb-1">${rows(summary.stillOpen, 'text-danger')}${more(summary.stillOpen)}</ul></div>`;
+	if (summary.inconclusive.length) html += `<div class="small mt-2"><strong>Inconclusive (error, origin block or challenged baseline):</strong><ul class="mb-1">${rows(summary.inconclusive, '')}${more(summary.inconclusive)}</ul></div>`;
+	if (summary.notRetested.length) html += `<div class="small mt-2 text-warning-emphasis">${summary.notRetested.length} finding(s) were not part of the replayed plan (the target or the WAF-specific variations changed since the scan).</div>`;
+	return html + '</div>';
+}
+
+async function retestOpenFindings() {
+	const snapshot = window.lastScanRequest;
+	const previous = window.latestScanResults;
+	const checkBtn = document.getElementById('checkBtn');
+	const retestBtn = document.getElementById('retestBtn');
+	if (!snapshot || !previous || !checkBtn || checkBtn.disabled) return;
+
+	const targets = retestSelectTargets(previous);
+	if (targets.length === 0) {
+		updateRetestButton();
+		return;
+	}
+	const falsePositiveTest = snapshot.params.falsePositiveTest === '1';
+	if (targets.length > RETEST_MAX_FINDINGS) {
+		const resultsEl = document.getElementById('results');
+		if (resultsEl) {
+			resultsEl.insertAdjacentHTML(
+				'afterbegin',
+				`<div class="alert alert-warning mb-3"><strong>Too many findings to retest at once:</strong> ${targets.length} (the limit is ${RETEST_MAX_FINDINGS}). Fix or patch the most severe ones first and run a new scan, or retest from the CLI (<code>--retest</code>).</div>`,
+			);
+		}
+		return;
+	}
+	const keys = targets.map(retestTestKey);
+
+	checkBtn.disabled = true;
+	if (retestBtn) retestBtn.disabled = true;
+	const cancelBtn = document.getElementById('cancelBtn');
+	if (cancelBtn) cancelBtn.style.display = 'flex';
+	const setProgress = (text) => {
+		if (retestBtn) retestBtn.innerHTML = `<span class="spinner-border spinner-border-sm me-1" role="status" aria-hidden="true"></span> ${text}`;
+	};
+	setProgress('Retesting…');
+
+	const retestResults = [];
+	let failure = null;
+	let cancelled = false;
+	try {
+		const controller = new AbortController();
+		currentAbortController = controller;
+		let page = 0;
+		let baseline = null;
+		for (;;) {
+			// Cancel Scan clears currentAbortController, so check the local one.
+			if (controller.signal.aborted) {
+				cancelled = true;
+				break;
+			}
+			// Most pages of a retest contain few or no matching tests (the plan is paged in full),
+			// so ask for big pages; the server still clamps them to its per-request budget.
+			const params = new URLSearchParams({ ...snapshot.params, pageSize: String(RETEST_PAGE_SIZE), page: String(page), envelope: '1' });
+			const resp = await fetch(`/api/check?${params.toString()}`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ ...snapshot.body, onlyTests: keys, ...(baseline ? { baseline } : {}) }),
+				signal: controller.signal,
+			});
+			if (!resp.ok) {
+				const text = await resp.text().catch(() => '');
+				failure = `Server error ${resp.status}`;
+				try {
+					const json = JSON.parse(text);
+					if (json && json.error) failure = json.error;
+				} catch {
+					if (text && text.length < 200) failure = text;
+				}
+				break;
+			}
+			const envelope = await resp.json();
+			if (!baseline && envelope.baseline) baseline = envelope.baseline;
+			for (const r of envelope.results || []) retestResults.push(r);
+			setProgress(`Retesting (${retestResults.length}/${targets.length})…`);
+			if (!envelope.hasMore) break;
+			page++;
+		}
+	} catch (e) {
+		if (e.name === 'AbortError') cancelled = true;
+		else failure = e.message || String(e);
+	} finally {
+		currentAbortController = null;
+		checkBtn.disabled = false;
+		if (retestBtn) {
+			retestBtn.disabled = false;
+			retestBtn.innerHTML = '🔁 Retest open findings (<span id="retestCount"></span>)';
+		}
+		if (cancelBtn) cancelBtn.style.display = 'none';
+	}
+
+	const resultsEl = document.getElementById('results');
+	if (cancelled || failure) {
+		const note = cancelled
+			? '<div class="alert alert-warning mb-3">Retest cancelled. The earlier results are unchanged.</div>'
+			: `<div class="alert alert-danger mb-3"><strong>Retest failed:</strong> ${escapeHtml(failure)}</div>`;
+		if (resultsEl) resultsEl.insertAdjacentHTML('afterbegin', note);
+		updateRetestButton();
+		return;
+	}
+
+	const summary = retestSummarize(targets, retestResults);
+	window.previousScanResults = previous;
+	window.latestScanResults = retestResults;
+	if (currentTestSession) {
+		currentTestSession.results = retestResults;
+		currentTestSession.totalTests = retestResults.length;
+	}
+	updateVirtualPatchBanner(retestResults, falsePositiveTest);
+	if (resultsEl) {
+		resultsEl.innerHTML = renderRetestSummary(summary, previous.length) + renderReport(retestResults, falsePositiveTest);
+		resultsEl.scrollIntoView({ behavior: 'smooth' });
+	}
+	highlightCategoryCheckboxesByResults(retestResults, falsePositiveTest);
+	updateRetestButton();
+}
+if (typeof window !== 'undefined') {
+	window.retestOpenFindings = retestOpenFindings;
+}
+
+// --- Origin discovery: find IPs that serve the target past the WAF ---
+
+function useOriginIp(ip) {
+	const input = document.getElementById('originIp');
+	if (!input) return;
+	input.value = ip;
+	safeStorage.setItem('wafchecker_originIp', ip);
+	input.focus();
+}
+if (typeof window !== 'undefined') {
+	window.useOriginIp = useOriginIp;
+}
+
+async function findOriginIps() {
+	const btn = document.getElementById('findOriginBtn');
+	const out = document.getElementById('originDiscoveryResults');
+	if (!btn || !out || btn.disabled) return;
+	const url = getNormalizedUrlInput();
+	let host = '';
+	try {
+		host = url ? new URL(url.replace(/\{PAYLOAD\}/g, 'x')).hostname : '';
+	} catch {}
+	if (!host) {
+		out.innerHTML = '<div class="small text-danger">Enter a target URL first.</div>';
+		return;
+	}
+	const label = btn.innerHTML;
+	btn.disabled = true;
+	btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1" role="status" aria-hidden="true"></span> Searching…';
+	out.innerHTML = `<div class="small text-muted">Looking for IPs that serve <code>${escapeHtml(host)}</code> directly (Certificate Transparency, DNS, MX, SPF)… this can take up to a minute.</div>`;
+	try {
+		const resp = await fetch(`/api/origin-discover?domain=${encodeURIComponent(host)}`);
+		const data = await resp.json().catch(() => ({}));
+		if (!resp.ok) {
+			out.innerHTML = `<div class="small text-danger">${escapeHtml(data.error || `Server error ${resp.status}`)}</div>`;
+			return;
+		}
+		out.innerHTML = renderOriginDiscovery(data, escapeHtml);
+	} catch (e) {
+		out.innerHTML = `<div class="small text-danger">Origin discovery failed: ${escapeHtml(e.message || String(e))}</div>`;
+	} finally {
+		btn.disabled = false;
+		btn.innerHTML = label;
+	}
+}
+if (typeof window !== 'undefined') {
+	window.findOriginIps = findOriginIps;
 }
 
 async function runReverseEngineering() {
@@ -907,6 +1261,8 @@ async function runReverseEngineering() {
         }
 
         const report = await response.json();
+        // Kept so a SARIF export of a scan of the same URL can embed it.
+        latestReverseEngineering = { url, report };
         renderReverseEngineering(report);
         
     } catch (e) {
@@ -1818,6 +2174,58 @@ function clearWAFResults() {
 }
 
 
+// Open Redirect detection (https://host/%2fevil.com -> Location: //evil.com)
+async function testOpenRedirect() {
+	const btn = document.getElementById('openRedirectBtn');
+	const url = getNormalizedUrlInput();
+	if (!url) {
+		alert('Please enter a URL first');
+		return;
+	}
+	btn.disabled = true;
+	const oldText = btn.textContent;
+	btn.textContent = 'Testing...';
+	try {
+		const response = await fetch(`/api/open-redirect?url=${encodeURIComponent(url)}`);
+		const data = await response.json();
+		if (response.ok) {
+			displayOpenRedirectResults(data);
+		} else {
+			alert(`Open redirect test failed: ${data.message || data.error || 'Unknown error'}`);
+		}
+	} catch (error) {
+		console.error('Open redirect test error:', error);
+		alert('Open redirect test failed. Please check the console for details.');
+	} finally {
+		btn.disabled = false;
+		btn.textContent = oldText;
+	}
+}
+
+function displayOpenRedirectResults(data) {
+	const resultsDiv = document.getElementById('results');
+	const probes = Array.isArray(data.probes) ? data.probes : [];
+	let html = '<div class="card mb-4"><div class="card-header"><h3>↪️ Open Redirect Test Results</h3></div><div class="card-body">';
+	html += data.vulnerable
+		? `<div class="alert alert-danger"><strong>⚠️ Open redirect found.</strong> The target redirects to <code>${escapeHtml(data.canaryHost)}</code> (${data.findings.length} of ${probes.length} probes).</div>`
+		: `<div class="alert alert-success"><strong>✅ No open redirect detected</strong> across ${probes.length} probes (canary <code>${escapeHtml(data.canaryHost)}</code>).</div>`;
+	if (probes.length > 0) {
+		html += '<div class="table-responsive"><table class="table table-sm"><thead><tr><th>Probe URL</th><th>Status</th><th>Redirects to</th><th>Result</th></tr></thead><tbody>';
+		probes.forEach((p) => {
+			const badge = p.vulnerable
+				? '<span class="badge bg-danger">⚠️ Open Redirect</span>'
+				: p.status === 'ERR' || p.status === 'BLOCKED'
+					? `<span class="badge bg-warning text-dark">${escapeHtml(p.error || String(p.status))}</span>`
+					: '<span class="badge bg-success">OK</span>';
+			const dest = p.location ? `<code>${escapeHtml(p.location)}</code>${p.via === 'refresh' ? ' <small class="text-muted">(Refresh)</small>' : ''}` : '<span class="text-muted">—</span>';
+			html += `<tr><td><code>${escapeHtml(p.url)}</code><br><small class="text-muted">${escapeHtml(p.description || '')}</small></td><td>${escapeHtml(String(p.status))}</td><td>${dest}</td><td>${badge}</td></tr>`;
+		});
+		html += '</tbody></table></div>';
+	}
+	html += '</div></div>';
+	resultsDiv.insertAdjacentHTML('afterbegin', html);
+}
+
 // HTTP Manipulation Testing functionality
 async function testHTTPManipulation() {
 	const btn = document.getElementById('httpManipulationBtn');
@@ -2096,6 +2504,8 @@ function sortResultsTable(col, type) {
 let currentTestSession = null;
 let currentBatchJob = null;
 let batchPollInterval = null;
+// Last reverse-engineering report ({ url, report }), embedded in SARIF exports of the same URL.
+let latestReverseEngineering = null;
 
 // Enhanced reporting and analytics functions
 function showExportControls() {
@@ -2131,6 +2541,9 @@ function exportResults(format) {
 			case 'pdf':
 				exportAsHTMLReport(currentTestSession);
 				break;
+			case 'sarif':
+				exportAsSARIF(currentTestSession).catch(reportExportError);
+				break;
 			default:
 				alert('Unknown export format');
 		}
@@ -2138,6 +2551,42 @@ function exportResults(format) {
 		console.error('Export failed:', error);
 		alert('Export failed. Please check the console for details.');
 	}
+}
+
+function reportExportError(error) {
+	console.error('Export failed:', error);
+	alert(`Export failed: ${error?.message || 'please check the console for details.'}`);
+}
+
+/**
+ * POSTs results to /api/report/sarif and downloads the SARIF file it returns.
+ * The server builds the document with the same generator the CLI uses.
+ */
+async function downloadSarifReport(body, fallbackFilename) {
+	const response = await fetch('/api/report/sarif', {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify(body),
+	});
+	if (!response.ok) {
+		let message = `HTTP ${response.status}`;
+		try {
+			const data = await response.json();
+			if (data && data.error) message = `${data.error} (HTTP ${response.status})`;
+		} catch {}
+		throw new Error(message);
+	}
+	const content = await response.text();
+	const match = /filename="([^"]+)"/.exec(response.headers.get('content-disposition') || '');
+	downloadFile(content, match ? match[1] : fallbackFilename, 'application/sarif+json');
+}
+
+function exportAsSARIF(session) {
+	const body = { targetUrl: session.url, results: session.results, startTimeUtc: session.startTime, endTimeUtc: session.endTime };
+	if (latestReverseEngineering && latestReverseEngineering.url === session.url) {
+		body.reverseEngineering = latestReverseEngineering.report;
+	}
+	return downloadSarifReport(body, generateFilename(session.url, 'sarif'));
 }
 
 function exportAsJSON(session, includeAnalysis) {
@@ -2900,6 +3349,7 @@ async function startClientSideBatchProcessing() {
 		// Update current URL display
 		updateBatchProgress(url, i, urls.length);
 
+		const urlStartTime = new Date().toISOString();
 		try {
 			// Test single URL
 			const result = await testSingleUrlClient(url, config);
@@ -2909,6 +3359,7 @@ async function startClientSideBatchProcessing() {
 					url: url,
 					success: true,
 					results: result,
+					startTime: urlStartTime,
 					timestamp: new Date().toISOString(),
 					totalTests: result.length,
 					bypassedTests: result.filter((r) => r.status === 200 || r.status === '200').length,
@@ -3055,7 +3506,7 @@ function finalizeBatchTest() {
 
 	if (startBtn) startBtn.style.display = 'inline-block';
 	if (stopBtn) stopBtn.style.display = 'none';
-	if (exportBtn) exportBtn.style.display = 'inline-block';
+	if (exportBtn) exportBtn.style.display = 'inline-flex';
 
 	// Final progress update
 	const progressText = document.getElementById('batchProgressText');
@@ -3138,9 +3589,23 @@ function displayBatchResults(job) {
 	resultsDiv.style.display = 'block';
 }
 
-function exportBatchResults() {
+function exportBatchResults(format = 'json') {
 	if (!currentBatchJob || !currentBatchJob.results) {
 		alert('No batch results to export');
+		return;
+	}
+
+	if (format === 'sarif') {
+		// One run per scanned URL; URLs whose scan failed have no results to report.
+		const targets = currentBatchJob.results
+			.filter((r) => r.success && Array.isArray(r.results))
+			.map((r) => ({ targetUrl: r.url, results: r.results, startTimeUtc: r.startTime, endTimeUtc: r.timestamp }));
+		if (targets.length === 0) {
+			alert('No successful batch results to export');
+			return;
+		}
+		const timestamp = new Date().toISOString().replace(/[:.]/g, '-').substring(0, 19);
+		downloadSarifReport({ targets }, `waf-checker_batch_${timestamp}.sarif`).catch(reportExportError);
 		return;
 	}
 

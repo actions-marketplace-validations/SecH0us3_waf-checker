@@ -51,6 +51,54 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
+  /api/open-redirect:
+    get:
+      summary: Detect path-based open redirects
+      description: >-
+        Requests probe paths such as `/%2fevil.com`, `/%5cevil.com` and `//evil.com/` on the target and reports
+        a finding when the response redirects (Location or Refresh header) to the canary host. Same-site hops are
+        followed (up to 2); off-site hops are never requested.
+      parameters:
+        - name: url
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uri
+          example: https://example.com
+        - name: canary
+          in: query
+          required: false
+          description: Host injected as the redirect destination. Defaults to evil.com.
+          schema:
+            type: string
+          example: evil.com
+      responses:
+        '200':
+          description: Open redirect report
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [target, canaryHost, vulnerable, findings, probes, timestamp]
+                properties:
+                  target: { type: string }
+                  canaryHost: { type: string }
+                  vulnerable: { type: boolean }
+                  findings:
+                    type: array
+                    items: { $ref: '#/components/schemas/OpenRedirectProbe' }
+                  probes:
+                    type: array
+                    items: { $ref: '#/components/schemas/OpenRedirectProbe' }
+                  timestamp: { type: string, format: date-time }
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '422':
+          description: Self-scan refused
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
   /api/check:
     get:
       summary: Run security payload check
@@ -168,6 +216,73 @@ paths:
                 $ref: '#/components/schemas/VirtualPatchReport'
         '400':
           $ref: '#/components/responses/BadRequestError'
+
+  /api/report/sarif:
+    post:
+      summary: Export audit results as SARIF 2.1.0
+      description: |
+        Converts audit results the caller already holds into a SARIF 2.1.0 log (for GitHub Code Scanning
+        and other SAST dashboards). The endpoint makes no network requests; target URLs are only written
+        into the report, but are still validated against the SSRF policy.
+
+        Send either `{ targetUrl?, results, reverseEngineering? }` for a single run, or `{ targets }`
+        for one SARIF document with one run per target. Limits: 5 MB request body, 100 targets,
+        20000 result items in total.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/SarifSingleTargetRequest'
+                - $ref: '#/components/schemas/SarifMultiTargetRequest'
+            examples:
+              single:
+                summary: One target
+                value:
+                  targetUrl: https://example.com
+                  results:
+                    - category: SQL Injection
+                      payload: "' OR 1=1 --"
+                      method: GET
+                      status: 200
+                      responseTime: 42
+              batch:
+                summary: Several targets
+                value:
+                  targets:
+                    - targetUrl: https://a.example.com
+                      results: []
+                    - targetUrl: https://b.example.com
+                      results: []
+      responses:
+        '200':
+          description: SARIF 2.1.0 log, sent as a file download
+          headers:
+            Content-Disposition:
+              description: '`attachment; filename="waf-checker_<host>_<timestamp>.sarif"` (`batch` as the host for several targets)'
+              schema:
+                type: string
+          content:
+            application/sarif+json:
+              schema:
+                $ref: '#/components/schemas/SarifLog'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '405':
+          description: Method other than POST
+        '413':
+          description: Request body larger than 5 MB
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                    example: Request body too large (limit 5242880 bytes)
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/audit:
     get:
@@ -313,8 +428,11 @@ components:
           example: true
         verdict:
           type: string
-          enum: [blocked, passed, exposed]
-          description: Coarse outcome ('blocked' by WAF, 'passed' without leak, or 'exposed' resource leak)
+          enum: [blocked, challenge, passed, exposed]
+          description: >-
+            Coarse outcome: 'blocked' by WAF, 'challenge' (bot-management CAPTCHA/JS
+            interstitial — stopped but bypassable), 'passed' without leak, or
+            'exposed' resource leak
           example: blocked
         error:
           type: string
@@ -349,6 +467,107 @@ components:
           type: boolean
           description: True if more result pages exist
           example: true
+
+    SarifSingleTargetRequest:
+      type: object
+      required:
+        - results
+      properties:
+        targetUrl:
+          type: string
+          description: Scanned URL, written into result locations. Must pass the SSRF policy.
+          example: https://example.com
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditResultItem'
+        reverseEngineering:
+          type: object
+          description: Optional report from /api/reverse-engineer, stored in the run's properties.
+          additionalProperties: true
+        startTimeUtc:
+          type: string
+          format: date-time
+          description: Scan start, written to invocations[].startTimeUtc. Defaults to the report generation time.
+        endTimeUtc:
+          type: string
+          format: date-time
+          description: Scan end, written to invocations[].endTimeUtc. Defaults to the report generation time.
+
+    OpenRedirectProbe:
+      type: object
+      properties:
+        technique: { type: string, example: encoded-slash }
+        description: { type: string }
+        url: { type: string, example: 'https://example.com/%2fevil.com' }
+        status:
+          oneOf:
+            - type: integer
+            - type: string
+              enum: [ERR, BLOCKED]
+        location: { type: [string, 'null'], example: //evil.com }
+        redirectTarget: { type: [string, 'null'], example: 'https://evil.com/' }
+        redirectChain: { type: array, items: { type: string } }
+        vulnerable: { type: boolean }
+        via: { type: [string, 'null'], enum: [location, refresh, null] }
+        error: { type: string }
+
+    SarifTarget:
+      type: object
+      required:
+        - targetUrl
+        - results
+      properties:
+        targetUrl:
+          type: string
+          example: https://a.example.com
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditResultItem'
+        reverseEngineering:
+          type: object
+          additionalProperties: true
+        startTimeUtc:
+          type: string
+          format: date-time
+          description: Scan start, written to invocations[].startTimeUtc. Defaults to the report generation time.
+        endTimeUtc:
+          type: string
+          format: date-time
+          description: Scan end, written to invocations[].endTimeUtc. Defaults to the report generation time.
+
+    SarifMultiTargetRequest:
+      type: object
+      required:
+        - targets
+      properties:
+        targets:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/SarifTarget'
+
+    SarifLog:
+      type: object
+      description: SARIF 2.1.0 log (https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html)
+      required:
+        - version
+        - runs
+      properties:
+        $schema:
+          type: string
+          example: https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json
+        version:
+          type: string
+          const: '2.1.0'
+        runs:
+          type: array
+          description: One run per target; runs[].automationDetails.id is `waf-checker/<host[:port]><path>/` (a `-2`, `-3`, ... suffix is added if two targets still collide). Target URLs are redacted (no userinfo or fragment, query values replaced with `REDACTED`).
+          items:
+            type: object
+            additionalProperties: true
 
     VirtualPatchOptions:
       type: object

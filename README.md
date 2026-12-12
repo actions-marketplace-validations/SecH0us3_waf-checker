@@ -52,6 +52,10 @@ All packages are thoroughly tested with automated unit, integration, property-ba
   - **Heuristic Pattern**: Generalized regular expressions covering the entire vulnerability class structure.
 - **Web UI Remediation Studio**: Interactive dashboard modal with live previews across all vendors, 1-click clipboard copy, format toggles, and file export.
 
+### 🎯 Severity & Fix-First Priorities
+- Every finding gets a `severity` (`critical` / `high` / `medium` / `low`) and a 0-10 `severityScore`: the category's impact tier (the same one SARIF uses), raised when the origin answered with content (`exposed`) and lowered when it served nothing (404/5xx). A payload bypass alone never reaches critical; a User-Agent / IP-header allow-list bypass does, because it lets every blocked request through.
+- Findings are grouped into a short **Fix First** list (category × kind, most severe first) with what to do about each: in the CLI summary, the Markdown report, the JSON report/`--json` (`priorities`), and the Web UI (panel + per-row badges). `summary.findingsBySeverity` counts findings per level.
+
 ### Attack Categories (28 total)
 SQL Injection, XSS, Command Injection, Path Traversal, SSRF, Local File Inclusion, Sensitive Files, Open Redirect, SSTI, XXE, NoSQL Injection, GraphQL Injection, JWT Attack (Header), JWT Attack (Param), Prototype Pollution (JSON Body), Prototype Pollution (URL/Param), LDAP Injection, XPath Injection, Spreadsheet Formula Injection, Log4Shell (JNDI), CRLF Injection, HTTP Parameter Pollution, User-Agent, IP Bypass, HTTP Request Smuggling, Web Cache Poisoning, UTF8/Unicode Bypass, WAF Inspection Limit Bypass (Padding).
 
@@ -60,11 +64,23 @@ SQL Injection, XSS, Command Injection, Path Traversal, SSRF, Local File Inclusio
 - Suggests specific bypass techniques based on detected WAF.
 - Can auto-switch to WAF-specific advanced payloads.
 
+### 🧩 Bot-Management Challenge Detection
+- Distinguishes an interactive **challenge** (CAPTCHA / JS interstitial) from an outright block: a challenge stops the automated request and counts toward protection, but the mitigation is challenge-based and bypassable with a real browser or a CAPTCHA solver, so it is surfaced under its own `challenge` verdict (CLI breakdown line, Web UI 🧩 badge, Markdown report row, and a `challenged` field in the report stats).
+- Recognises challenges from **Cloudflare**, **Vercel Firewall**, **DataDome**, **HUMAN (PerimeterX)**, **Kasada**, and CAPTCHA widgets (**Turnstile**, **reCAPTCHA**, **hCaptcha**, **Arkose Labs**, **Friendly Captcha**). Only challenge-specific signals set the verdict (`cf-mitigated: challenge`, `x-vercel-mitigated: challenge`, the vendors' interstitial pages on a 403/429/503). Vendor cookies, headers, and sensor scripts that also appear on normal responses identify the vendor but never mark a request as stopped.
+- If the benign baseline request is challenged too, challenged probes are reported as inconclusive (`baselineNote: 'challenged_on_benign'`) instead of protected.
+
 ### Advanced Payloads & Encoding
 - WAF Bypass Payloads — double encoding, unicode, mixed case, comment injection, polyglot payloads.
 - Enhanced Payloads — modern evasion techniques.
 - Encoding Variations — URL, Unicode, HTML Entity, Hex, Octal, Base64 encoding with automatic combinations.
 - WAF-specific bypasses for Cloudflare, AWS WAF, ModSecurity.
+
+### 🎯 Origin Discovery (`origin-discover`, CLI only)
+- The most common real-world WAF bypass is an origin server that still accepts traffic from anywhere. `waf-checker origin-discover example.com` looks for one.
+- Collects candidate IPs passively: Certificate Transparency subdomains (crt.sh), common origin host names (`origin`, `direct`, `dev`, `staging`, `mail`…), MX hosts, and SPF `ip4:`/`ip6:` entries (`--names` adds your own).
+- Drops the front-door IPs, published Cloudflare edge ranges and non-public addresses, then requests the home page from each candidate with the domain's Host header/SNI and compares the answer with the page served through the WAF: `ORIGIN` (same page — the WAF can be skipped), `responds` (different content), `edge` (CDN/WAF fingerprints) or no answer.
+- Prints a ready `check … --origin-ip <ip> -k` command for each origin found; `--json` and `--fail-on-finding` for automation.
+- **Web UI**: **🔎 Find origin IPs** under *Origin IP Override* runs the same search for the target's host (`GET /api/origin-discover?domain=…`) and offers *Use this IP* for each candidate. The Worker has no system resolver, so names are resolved over DNS-over-HTTPS (Cloudflare), and it is deliberately limited: at most 60 host names resolved, 15 IPs probed, 6 requests per client per hour (HTTP 429 beyond that). The CLI has none of these limits. The search runs for the host name of the target URL (for `app.example.com`, subdomains of that host); enter the apex domain to cover its siblings too. Direct probes use the same `cf.resolveOverride` mechanism as the Origin IP Override of `/api/check`.
 
 ### HTTP Protocol Manipulation
 - HTTP Verb Tampering — test uncommon HTTP methods.
@@ -83,15 +99,22 @@ SQL Injection, XSS, Command Injection, Path Traversal, SSRF, Local File Inclusio
 - Diff a scan against a previously saved JSON report to surface **new bypasses** (previously blocked, now not), **newly blocked** payloads, and added/removed tests.
 - CI gate (`--fail-on-regression`) that fails only on *worsening* WAF posture, not on the full result list — ideal for catching managed-ruleset drift.
 
+### 🔁 Fix Verification (`--retest`)
+- After deploying virtual patches, replay **only the findings** from a previous JSON report instead of the whole scan: `waf-checker check <url> [same options] --retest previous.json`.
+- Reports `Closed: N/M`, what is still open, and inconclusive results. Findings that the current options no longer plan (different categories, methods or payload options) are listed as *not retested*.
+- Retests what `--patch` generates rules for: unblocked 200 responses, User-Agent / IP-header allow-list bypasses and open redirects. Add `--retest-include-misses` for unblocked 404/5xx results.
+- Combine with `--fail-on-bypass` to keep CI red until every finding is closed.
+- **Web UI**: after a scan, the **🔁 Retest open findings (N)** button in the export bar replays the same request (same options, same WAF variations) for only those findings and shows a Closed / Still open / Inconclusive summary above the retested rows. The exports then contain the retested results. The browser selection logic (`retest.js`) is checked against the core's in CI so the two cannot drift.
+
 ---
 
 ## Project Structure
 
 The project is structured as an NPM Workspaces monorepo:
 
-- [**`packages/core/`**](file:///Users/alex/src/waf-checker/packages/core): The core security testing library, payloads definition, WAF fingerprinting signatures, and obfuscation encoders.
-- [**`packages/worker/`**](file:///Users/alex/src/waf-checker/packages/worker): Cloudflare Worker package serving the static HTML/JS Web UI and JSON API endpoints.
-- [**`packages/cli/`**](file:///Users/alex/src/waf-checker/packages/cli): Node.js command-line interface tool for executing audits directly from your terminal.
+- [**`packages/core/`**](packages/core): The core security testing library, payloads definition, WAF fingerprinting signatures, and obfuscation encoders.
+- [**`packages/worker/`**](packages/worker): Cloudflare Worker package serving the static HTML/JS Web UI and JSON API endpoints.
+- [**`packages/cli/`**](packages/cli): Node.js command-line interface tool for executing audits directly from your terminal.
 
 ---
 
@@ -120,7 +143,7 @@ The Web UI will be accessible at `http://localhost:8787` (or another port if 878
 
 To deploy the Worker to Cloudflare:
 ```bash
-npx wrangler deploy --workspace=packages/worker
+npm run deploy --workspace=packages/worker
 ```
 
 The Worker needs the **Workers Paid** plan: scan and audit pages are sized for its 10,000 subrequests per request (`[limits] subrequests` in `wrangler.toml`, `WORKER_SUBREQUEST_LIMIT` in `packages/core/src/check.ts`). The Free plan allows only 50 external subrequests per request: one scan page with the User-Agent bypass test (on by default in the UI) or with redirects followed goes past that.
@@ -186,6 +209,17 @@ Detect the WAF vendor behind a target URL:
 node packages/cli/dist/index.js detect <url>
 ```
 
+#### Open Redirect detection
+The regular scan's **Open Redirect** category (`check -c "Open Redirect"` or the sidebar checkbox) also requests these paths and marks any response that redirects to `evil.com`; `--fail-on-bypass` fails on them too. The dedicated command below adds same-site hop following and a custom canary host.
+
+Probe path-based open redirects such as `https://example.com/%2fevil.com`: if the target answers with a redirect to `evil.com` (`Location: //evil.com`, `/\evil.com`, `https://evil.com/...` or a `Refresh` header), it is reported as vulnerable. Same-site hops (e.g. trailing-slash canonicalization) are followed; the off-site hop is never requested.
+```bash
+node packages/cli/dist/index.js open-redirect https://example.com
+```
+```bash
+node packages/cli/dist/index.js open-redirect https://example.com --canary attacker.example --json --fail-on-finding
+```
+
 #### Vulnerability payload audit
 Run an audit against a target URL:
 ```bash
@@ -218,6 +252,23 @@ node packages/cli/dist/index.js check https://example.com -o report.html
 node packages/cli/dist/index.js check https://example.com -o summary.md
 ```
 > The report format is deduced from the output file extension, or set explicitly with `-f, --format` (`json`, `csv`, `html`, `sarif`, `markdown`, `junit`). Each attack payload becomes a JUnit `<testcase>`; WAF bypasses are reported as `failure`s and transport/server errors as `error`s, so CI runners surface them directly.
+
+#### 📑 SARIF & GitHub Code Scanning
+SARIF 2.1.0 reports plug straight into GitHub Code Scanning (the **Security → Code scanning** tab) and any other SARIF viewer. Every WAF bypass becomes a result under a per-category rule (`WAF-SQL-INJECTION`, `WAF-XSS`, …), located at the target URL.
+
+```bash
+# Single target: one SARIF run
+node packages/cli/dist/index.js check https://example.com --sarif-output waf-results.sarif
+
+# Batch: one SARIF document with one run per target URL
+node packages/cli/dist/index.js batch targets.txt --sarif-output waf-results.sarif
+# (equivalent: -o waf-results.sarif, or -f sarif -o <path>)
+```
+
+- **Batch mode** writes a single file in which each successfully scanned target gets its own run with its own `automationDetails.id` (`waf-checker/<host[:port]><path>/`, e.g. `waf-checker/example.com/` or `waf-checker/example.com/api/`; targets that still collide get a `-2`, `-3`, ... suffix in file order) and its real scan start/end times, so GitHub tracks alerts per target. Targets that failed to scan are left out rather than written as an empty run, so a transient network error does not mark that target's open alerts as fixed.
+- **Web UI**: after a scan finishes, the SARIF export button next to the other report downloads saves the same format for the current target.
+- Target URLs are redacted in the report: credentials (`user:pass@`) and the `#fragment` are removed and every query parameter value is replaced with `REDACTED` (names are kept); scheme, host, port and path are kept. An unparsable URL is written as `urn:waf-checker:invalid-target-url`. Attack payloads are reported verbatim.
+- JUnit XML is still single-target only (`check`).
 
 #### CI/CD Integration & Protection Thresholds
 Fail CI/CD pipelines when protection rate is below required threshold or when bypasses are detected:
@@ -337,6 +388,32 @@ jobs:
           path: waf-report.html
 ```
 
+To audit several targets in one job, point the action at a batch file instead of `target-url`. The SARIF upload stays the same — the file contains one run per target:
+
+```yaml
+jobs:
+  waf-batch-audit:
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write # Required for SARIF upload
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run WAF Checker (batch)
+        uses: SecH0us3/waf-checker@main
+        with:
+          batch-file: 'waf-targets.txt' # one URL per line, '#' for comments
+          sarif-output: 'waf-results.sarif'
+
+      - name: Upload SARIF to GitHub Security Tab
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: 'waf-results.sarif'
+          # No `category:` here: each run already carries its own per-target automationDetails.id
+```
+
 ### 3. Docker Version
 
 You can run the CLI using Docker, either by pulling the pre-built image from GitHub Container Registry or by building it locally.
@@ -398,6 +475,7 @@ The Cloudflare Worker exposes a public REST API consumed by scanners and fuzzers
 | Endpoint | Method | Description |
 |---|---|---|
 | `/api/waf-detect` | `GET` | Fingerprints WAF vendor, confidence score, and suggested bypasses. |
+| `/api/open-redirect` | `GET` | Detects path-based open redirects (`/%2fevil.com` → `Location: //evil.com`). Optional `canary` host param. |
 | `/api/check` | `GET`, `POST` | Probes target with attack payloads. Supports pagination & category filtering. |
 | `/api/virtual-patch` | `POST` | Generates remediation rules for Cloudflare, AWS, ModSec, NGINX, Caddy, HAProxy, Coraza. |
 | `/api/reverse-engineer` | `GET`, `POST` | Reverse engineers OWASP CRS rules, anomaly thresholds, and body limits. |
@@ -427,7 +505,7 @@ The Cloudflare Worker exposes a public REST API consumed by scanners and fuzzers
 - **Per-Result Verdict & Block Flags**:
   Every `AuditResultItem` includes:
   - `blocked: boolean` — Whether the WAF intervened before reaching the origin.
-  - `verdict: 'blocked' | 'passed' | 'exposed'` — Distinct outcome differentiating between leaks (`exposed`) and coverage gaps (`passed`).
+  - `verdict: 'blocked' | 'challenge' | 'passed' | 'exposed'` — Distinct outcome differentiating a hard block (`blocked`), a bot-management challenge (`challenge` — CAPTCHA/JS interstitial, counted as protected but bypassable), a resource leak (`exposed`), and a coverage gap (`passed`).
   - `error: string | null` — Explicit error category on network drop (e.g. `'timeout'`, `'dns'`, `'connection_reset'`).
 
 - **Self-Scan Refusal (HTTP 422)**:

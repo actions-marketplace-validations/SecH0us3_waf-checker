@@ -21,8 +21,24 @@ import {
 	diffScans,
 	parseStoredReport,
 	ScanDiff,
+	detectOpenRedirect,
+	isValidCanaryHost,
+	DEFAULT_OPEN_REDIRECT_CANARY,
+	isBaselineInconclusive,
+	discoverOrigins,
+	DiscoveryDeps,
+	DiscoveryReport,
+	ProbeResponse,
+	AuditResultItem,
+	selectRetestTargets,
+	retestKeys,
+	summarizeRetest,
+	RetestSummary,
+	RetestEntry,
+	prioritizeFindings,
 } from '@waf-checker/core';
-import { writeReport, deduceFormat, ReportFormat } from './report';
+import { writeReport, deduceFormat, ReportFormat, toBatchSummaries } from './report';
+import { Resolver } from 'node:dns/promises';
 
 let useColor = true;
 
@@ -260,6 +276,51 @@ function runScanDiff(comparePath: string, current: any[]): ScanDiff | null {
 	return diff;
 }
 
+/** Load a previous report and pick the findings a --retest should replay. Exits on a bad report. */
+function loadRetestTargets(reportPath: string, includeMisses: boolean): AuditResultItem[] {
+	let previous: AuditResultItem[];
+	try {
+		previous = parseStoredReport(fs.readFileSync(reportPath, 'utf8'));
+	} catch (err: any) {
+		console.error(colors.red(`Error reading --retest report "${reportPath}": ${err.message}`));
+		process.exit(1);
+	}
+	return selectRetestTargets(previous, { includeMisses });
+}
+
+function printRetestSummary(summary: RetestSummary): void {
+	const fmt = (e: RetestEntry) => {
+		const tech = e.bypassTechnique ? ` [${e.bypassTechnique}]` : '';
+		const now = e.status !== undefined ? `  now: ${e.status}` : '';
+		return `    • ${e.category} (${e.method})${tech}${now}  payload: ${e.payload.substring(0, 80)}`;
+	};
+	const retested = summary.total - summary.notRetested.length;
+	console.log();
+	console.log(colors.cyan('🔁 Retest of previous findings'));
+	console.log(
+		`  ${colors.green(`Closed: ${summary.closed.length}/${retested}`)}  ·  ` +
+			`${summary.stillOpen.length > 0 ? colors.red(`Still open: ${summary.stillOpen.length}`) : colors.green('Still open: 0')}  ·  ` +
+			`Inconclusive: ${summary.inconclusive.length}` +
+			(summary.notRetested.length > 0 ? `  ·  ${colors.yellow(`Not retested: ${summary.notRetested.length}`)}` : ''),
+	);
+	if (summary.stillOpen.length > 0) {
+		console.log(colors.red('\n  ⚠️  Still getting past the WAF:'));
+		for (const e of summary.stillOpen.slice(0, 50)) console.log(colors.red(fmt(e)));
+		if (summary.stillOpen.length > 50) console.log(`    ... and ${summary.stillOpen.length - 50} more.`);
+	}
+	if (summary.inconclusive.length > 0) {
+		console.log(colors.yellow('\n  ❓ Inconclusive (error, origin block or challenged baseline):'));
+		for (const e of summary.inconclusive.slice(0, 20)) console.log(colors.yellow(fmt(e)));
+	}
+	if (summary.notRetested.length > 0) {
+		console.log(
+			colors.yellow(
+				`\n  ⚠️  ${summary.notRetested.length} finding(s) were not part of this scan's plan. Re-run with the same --methods, --categories and payload options (--advanced, --enhanced, --encoding-variations, --detected-waf/--auto-detect-waf, --false-positives) as the scan that produced the report.`,
+			),
+		);
+	}
+}
+
 // Command: detect
 program
 	.command('detect <url>')
@@ -302,6 +363,191 @@ program
 			console.log();
 		} catch (err: any) {
 			console.error(`Error: WAF detection failed: ${err.message}`);
+			process.exit(1);
+		}
+	});
+
+// Command: open-redirect
+program
+	.command('open-redirect <url>')
+	.description('Detect path-based Open Redirect (e.g. https://example.com/%2fevil.com -> Location: //evil.com)')
+	.option('-p, --proxy <url>', 'Proxy URL (HTTP/HTTPS)')
+	.option('--canary <host>', `Attacker host injected into the probe paths (default: ${DEFAULT_OPEN_REDIRECT_CANARY})`)
+	.option('--allow-local', 'Allow testing localhost, 127.0.0.1, and private IP ranges (Docker/LAN)', false)
+	.option('-k, --insecure', 'Skip TLS certificate verification (like curl -k)', false)
+	.option('--fail-on-finding', 'Exit with exit code 1 if an open redirect is found', false)
+	.option('--json', 'Output results in JSON format')
+	.action(async (url: string, options: any) => {
+		const allowLocal = Boolean(options.allowLocal);
+		try {
+			if (!isValidTargetUrl(url, { allowLocal })) {
+				console.error(colors.red(`Error: Invalid target URL "${url}" or restricted IP.`));
+				process.exit(1);
+			}
+			if (options.canary !== undefined && !isValidCanaryHost(String(options.canary))) {
+				console.error(colors.red(`Error: --canary "${options.canary}" must be a plain host name (e.g. evil.com).`));
+				process.exit(1);
+			}
+
+			const customFetch = getFetch({ proxy: options.proxy, insecure: Boolean(options.insecure) });
+			const report = await detectOpenRedirect(url, { fetch: customFetch, canaryHost: options.canary, allowLocal, quiet: true });
+
+			if (options.json) {
+				console.log(JSON.stringify(report, null, 2));
+			} else {
+				console.log(`\n=== Open Redirect Results for ${colors.cyan(redactUrl(report.target))} ===`);
+				console.log(`Canary host: ${colors.bold(report.canaryHost)}`);
+				console.log(`Probes:      ${report.probes.length}`);
+				console.log(`Status:      ${report.vulnerable ? colors.red('⚠️  OPEN REDIRECT FOUND') : colors.green('✅ No open redirect detected')}`);
+				console.log();
+				for (const p of report.probes) {
+					const mark = p.vulnerable ? colors.red('VULN') : p.status === 'ERR' || p.status === 'BLOCKED' ? colors.yellow(String(p.status)) : colors.dim(' ok ');
+					const dest = p.location ? ` -> ${p.vulnerable ? colors.red(p.location) : colors.dim(p.location)}${p.via === 'refresh' ? colors.dim(' (Refresh)') : ''}` : '';
+					console.log(`  [${mark}] ${String(p.status).padEnd(3)} ${p.url}${dest}`);
+				}
+				console.log();
+			}
+
+			if (report.vulnerable && options.failOnFinding) process.exit(1);
+		} catch (err: any) {
+			console.error(`Error: Open redirect test failed: ${err.message}`);
+			process.exit(1);
+		}
+	});
+
+/** Network access for origin discovery: system DNS, crt.sh, and direct-to-IP requests. */
+function originDiscoveryDeps(timeoutMs: number): DiscoveryDeps {
+	const resolver = new Resolver({ timeout: Math.min(timeoutMs, 5000), tries: 2 });
+	const BODY_LIMIT = 256 * 1024;
+	return {
+		async ctNames(domain) {
+			const res = await fetch(`https://crt.sh/?q=${encodeURIComponent('%.' + domain)}&output=json`, {
+				signal: AbortSignal.timeout(Math.max(timeoutMs, 30_000)),
+				headers: { Accept: 'application/json' },
+			});
+			if (!res.ok) throw new Error(`crt.sh answered HTTP ${res.status}`);
+			const rows = (await res.json()) as Array<{ name_value?: string; common_name?: string }>;
+			return rows.flatMap((r) => [r.name_value ?? '', r.common_name ?? '']);
+		},
+		async resolveIps(host) {
+			const [v4, v6] = await Promise.all([resolver.resolve4(host).catch(() => []), resolver.resolve6(host).catch(() => [])]);
+			return [...v4, ...v6];
+		},
+		async resolveMx(domain) {
+			return (await resolver.resolveMx(domain)).map((m) => m.exchange);
+		},
+		async resolveTxt(domain) {
+			return (await resolver.resolveTxt(domain)).map((chunks) => chunks.join(''));
+		},
+		async fetchHome(domain, ip): Promise<ProbeResponse | null> {
+			// The origin's certificate rarely matches when reached by IP, so direct
+			// probes skip verification; the reference request through the WAF does not.
+			const f = getFetch(ip ? { originIp: normalizeOriginIp(ip), targetHost: domain, insecure: true } : {});
+			for (const scheme of ['https', 'http'] as const) {
+				try {
+					const res = await f(`${scheme}://${domain}/`, { redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
+					const body = (await res.text()).slice(0, BODY_LIMIT);
+					return { status: res.status, headers: res.headers, body, scheme };
+				} catch {
+					// try the next scheme
+				}
+			}
+			return null;
+		},
+	};
+}
+
+function printOriginReport(report: DiscoveryReport): void {
+	console.log(`\n=== Origin Discovery for ${colors.cyan(report.domain)} ===`);
+	console.log(`Front door IPs: ${report.frontIps.length ? report.frontIps.join(', ') : colors.yellow('none')}`);
+	if (report.referenceStatus !== undefined) console.log(`Reference page through the WAF: HTTP ${report.referenceStatus}`);
+	for (const w of report.warnings) console.log(colors.yellow(`⚠️  ${w}`));
+
+	const origins = report.candidates.filter((c) => c.verdict === 'origin');
+	console.log();
+	if (report.candidates.length === 0) {
+		console.log(colors.green('No candidate IPs outside the WAF/CDN were found.'));
+	} else {
+		for (const c of report.candidates) {
+			const mark =
+				c.verdict === 'origin'
+					? colors.red('ORIGIN    ')
+					: c.verdict === 'responds'
+						? colors.yellow('responds  ')
+						: c.verdict === 'edge'
+							? colors.dim('edge      ')
+							: colors.dim('no answer ');
+			const src = c.sources.slice(0, 3).join(', ') + (c.sources.length > 3 ? ` +${c.sources.length - 3}` : '');
+			console.log(`  [${mark}] ${c.ip.padEnd(39)} ${colors.dim(src)}`);
+			if (c.verdict !== 'unreachable') console.log(colors.dim(`               ${c.reason}`));
+		}
+	}
+	if (report.notProbed > 0) console.log(colors.yellow(`\n  ${report.notProbed} more candidate(s) not probed (raise --max-probes).`));
+	if (report.skipped.length > 0) console.log(colors.dim(`  ${report.skipped.length} IP(s) skipped (front door, CDN edge or non-public).`));
+
+	console.log();
+	if (origins.length > 0) {
+		console.log(colors.red(`⚠️  ${origins.length} IP(s) serve the site directly — the WAF can be bypassed.`));
+		console.log('   Restrict the origin to the WAF/CDN egress ranges (or use an authenticated tunnel), then confirm with:');
+		for (const o of origins) {
+			console.log(colors.cyan(`   waf-checker check 'https://${report.domain}/?q={PAYLOAD}' --origin-ip ${o.ip} -k`));
+		}
+	} else if (report.candidates.length > 0) {
+		console.log(colors.green('✅ No candidate served the same page as the site behind the WAF.'));
+	}
+	console.log();
+}
+
+// Command: origin-discover
+program
+	.command('origin-discover <domain>')
+	.description(
+		'Find IPs that serve the site directly, past the WAF/CDN: collects candidates from Certificate Transparency (crt.sh), common origin host names, MX and SPF records, then compares each one\'s answer for the domain with the page served through the WAF',
+	)
+	.option('--no-ct', 'Skip the Certificate Transparency (crt.sh) lookup')
+	.option('--names <list>', 'Extra host labels or names to try: comma-separated, or a file with one per line')
+	.option('--max-probes <number>', 'Most candidate IPs to probe', '40')
+	.option('--concurrency <number>', 'Parallel DNS lookups and probes', '8')
+	.option('--timeout <ms>', 'Per-request timeout in milliseconds', '8000')
+	.option('--fail-on-finding', 'Exit with exit code 1 if an IP serves the site directly', false)
+	.option('--json', 'Output results in JSON format')
+	.action(async (target: string, options: any) => {
+		try {
+			let domain = String(target).trim();
+			if (/^https?:\/\//i.test(domain)) domain = new URL(domain).hostname;
+			domain = domain.toLowerCase().replace(/\.$/, '');
+			if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain) || !isValidTargetUrl(`https://${domain}/`)) {
+				console.error(colors.red(`Error: "${target}" is not a public domain name.`));
+				process.exit(1);
+			}
+			const num = (v: any, name: string) => {
+				const n = Number(v);
+				if (!Number.isInteger(n) || n < 1) {
+					console.error(colors.red(`Error: ${name} must be a positive integer (received: ${v}).`));
+					process.exit(1);
+				}
+				return n;
+			};
+			let extraNames: string[] = [];
+			if (options.names) {
+				const raw = fs.existsSync(options.names) ? fs.readFileSync(options.names, 'utf8') : String(options.names);
+				extraNames = raw.split(/[\s,]+/).filter(Boolean);
+			}
+
+			const report = await discoverOrigins(domain, originDiscoveryDeps(num(options.timeout, '--timeout')), {
+				useCt: options.ct !== false,
+				extraNames,
+				maxProbes: num(options.maxProbes, '--max-probes'),
+				concurrency: num(options.concurrency, '--concurrency'),
+				log: options.json ? undefined : (m) => console.error(colors.dim(m)),
+			});
+
+			if (options.json) console.log(JSON.stringify(report, null, 2));
+			else printOriginReport(report);
+
+			if (options.failOnFinding && report.candidates.some((c) => c.verdict === 'origin')) process.exit(1);
+		} catch (err: any) {
+			console.error(`Error: Origin discovery failed: ${err.message}`);
 			process.exit(1);
 		}
 	});
@@ -349,6 +595,8 @@ checkCmd
 	.option('--fail-on-bypass', 'Exit with exit code 1 if any bypasses are detected', false)
 	.option('--compare <path>', 'Compare against a previous JSON report and show regressions/improvements (scan diff)')
 	.option('--fail-on-regression', 'Exit with exit code 1 if any payload blocked in the --compare report is no longer blocked', false)
+	.option('--retest <path>', 'Verify fixes: replay only the findings from a previous JSON report (200 bypasses, User-Agent/IP allow-list bypasses, open redirects) and report which are now closed. Use the same scan options as the run that produced the report. Combine with --fail-on-bypass to fail CI while any finding stays open')
+	.option('--retest-include-misses', 'With --retest, also replay unblocked 404/5xx results (like --patch-include-misses)', false)
 	.option('--allow-local', 'Allow testing localhost, 127.0.0.1, and private IP ranges (Docker/LAN)', false)
 	.option('--origin-ip <ip>', 'Resolve the target hostname to this known origin IP behind the WAF (Host header and TLS stay on the domain) to test whether the origin is reachable directly, past the WAF. Public IP only; not compatible with --proxy')
 	.option('-k, --insecure', 'Skip TLS certificate verification (like curl -k). Dangerous — disables protection against MITM; use only for trusted targets (e.g. with --origin-ip where the origin cert will not match the domain)', false)
@@ -390,6 +638,20 @@ checkCmd
 					process.exit(1);
 				}
 				requestLimit = n;
+			}
+
+			let retestTargets: AuditResultItem[] | undefined;
+			if (options.retest) {
+				if (requestLimit !== undefined) {
+					console.error(colors.red('Error: --retest cannot be combined with --limit/--max-requests (the limit would cut the plan before the findings are reached).'));
+					process.exit(1);
+				}
+				retestTargets = loadRetestTargets(options.retest, Boolean(options.retestIncludeMisses));
+				if (retestTargets.length === 0) {
+					console.log(colors.green(`No open findings in ${options.retest}: nothing to retest.`));
+					return;
+				}
+				if (!isQuiet) console.error(colors.cyan(`[+] Retesting ${retestTargets.length} finding(s) from ${options.retest}`));
 			}
 
 			if (options.insecure && !isQuiet) {
@@ -457,6 +719,7 @@ checkCmd
 					concurrency,
 					pageSize: requestLimit ?? ALL_PAYLOADS_PAGE_SIZE,
 					originIpOverride: originIp,
+					...(retestTargets ? { onlyTests: retestKeys(retestTargets) } : {}),
 				}
 			);
 
@@ -502,17 +765,37 @@ checkCmd
 				}
 			}
 
+			const retestSummary = retestTargets ? summarizeRetest(retestTargets, results) : undefined;
+
 			if (options.json) {
-				console.log(JSON.stringify({ results, reverseEngineering: reverseReport, virtualPatches: patchReport }, null, 2));
+				console.log(
+					JSON.stringify(
+						{
+							results,
+							priorities: prioritizeFindings(results),
+							reverseEngineering: reverseReport,
+							virtualPatches: patchReport,
+							...(retestSummary ? { retest: retestSummary } : {}),
+						},
+						null,
+						2,
+					),
+				);
 				return;
 			}
 
 			console.log(`\n=== WAF Audit Results for ${colors.cyan(url)} ===`);
 			console.log(`Total tests executed: ${results.length}`);
 
-			const blocked = results.filter((r: any) => (r.status === 403 || r.status === 'BLOCKED' || r.blocked === true) && r.baselineNote !== 'origin_blocked');
-			const bypassed = results.filter((r: any) => (r.status === 200 || r.status === '200') && r.blocked !== true);
+			const blocked = results.filter((r: any) => (r.status === 403 || r.status === 'BLOCKED' || r.blocked === true) && !isBaselineInconclusive(r));
+			// Challenges are a subset of `blocked`: the request was stopped by an
+			// interactive CAPTCHA/JS interstitial (bypassable with a real browser/solver)
+			// rather than an outright deny. Surfaced separately so operators know the
+			// mitigation is challenge-based.
+			const challenged = results.filter((r: any) => r.verdict === 'challenge');
+			const bypassed = results.filter((r: any) => (r.status === 200 || r.status === '200') && r.blocked !== true && !isBaselineInconclusive(r));
 			const originBlocked = results.filter((r: any) => r.baselineNote === 'origin_blocked');
+			const challengedOnBaseline = results.filter((r: any) => r.baselineNote === 'challenged_on_benign');
 			const redirect = results.filter((r: any) => r.is_redirect);
 			const errors = results.filter((r: any) => r.status === 'ERR');
 			// Legitimate User-Agent & Trusted IP Header bypasses: blocked (403) normally,
@@ -525,8 +808,10 @@ checkCmd
 			const protectionScore = results.length ? Math.round((blocked.length / results.length) * 100) : 100;
 
 			console.log(`  🛡️ Blocked:   ${colors.green(`${blocked.length} (${protectionScore}%)`)}`);
+			if (challenged.length > 0) console.log(`  🧩 Challenged: ${colors.yellow(`${challenged.length} (bot-management CAPTCHA/JS interstitial — bypassable with a real browser/solver)`)}`);
 			console.log(`  🔓 Bypassed:  ${bypassed.length > 0 ? colors.red(`${bypassed.length} (${results.length ? Math.round(bypassed.length / results.length * 100) : 0}%)`) : colors.green('0 (0%)')}`);
 			if (originBlocked.length > 0) console.log(`  ⚠️ Origin 403: ${colors.yellow(`${originBlocked.length} (matches benign baseline 403/406)`)}`);
+			if (challengedOnBaseline.length > 0) console.log(`  ⚠️ Baseline challenged: ${colors.yellow(`${challengedOnBaseline.length} (benign request got the same bot challenge — inconclusive)`)}`);
 			if (redirect.length > 0) console.log(`  🔄 Redirects: ${colors.yellow(String(redirect.length))}`);
 			if (errors.length > 0) console.log(`  ⚠️ Errors:    ${colors.red(String(errors.length))}`);
 
@@ -577,7 +862,7 @@ checkCmd
 				console.log(colors.yellow('   (blocked normally, but let through when spoofing proxy/forwarding headers)'));
 				console.log('--------------------------------------------------------------------------------');
 				ipBypasses.slice(0, 50).forEach((r: any) => {
-					const headersList = r.ipHeaderBypass.hits.map((h: any) => `${h.header}: ${h.value}`).join(', ');
+					const headersList = r.ipHeaderBypass.hits.map((h: any) => `${h.headerName}: ${h.headerValue}`).join(', ');
 					const cat = colors.cyan(r.category);
 					const pay = colors.bold(String(r.payload).substring(0, 50));
 					console.log(`  • ${cat} [${r.method}] ${colors.green('403')} ${colors.red('→ bypassed')} via ${colors.red(headersList)}`);
@@ -587,6 +872,31 @@ checkCmd
 					console.log(`  ... and ${colors.yellow(String(ipBypasses.length - 50))} more Trusted IP header bypasses.`);
 				}
 				console.log('--------------------------------------------------------------------------------');
+			}
+
+			// Open redirects: a response that sent the client to evil.com
+			// (e.g. GET /%2fevil.com -> Location: //evil.com).
+			const openRedirects = results.filter((r: any) => r.openRedirect);
+			if (openRedirects.length > 0) {
+				console.log(`\n${colors.red('↪️  OPEN REDIRECT DETECTED:')}`);
+				console.log('--------------------------------------------------------------------------------');
+				openRedirects.forEach((r: any) => {
+					const via = r.openRedirect.via === 'refresh' ? ' (Refresh header)' : '';
+					console.log(`  • [${r.method}] ${colors.bold(String(r.payload))} ${colors.yellow(String(r.status))} ${colors.red(`→ ${r.openRedirect.location}`)}${via}`);
+				});
+				console.log('--------------------------------------------------------------------------------');
+			}
+
+			const priorities = prioritizeFindings(results);
+			if (priorities.length > 0) {
+				const sevColor = (s: string) => (s === 'critical' || s === 'high' ? colors.red : s === 'medium' ? colors.yellow : colors.dim);
+				console.log(`\n${colors.bold('🎯 FIX FIRST')} ${colors.dim('(grouped by category, most severe first)')}`);
+				priorities.forEach((p, i) => {
+					const sev = sevColor(p.severity)(`${p.severity.toUpperCase()} ${p.score.toFixed(1)}`);
+					console.log(`  ${i + 1}. [${sev}] ${colors.cyan(p.category)} — ${p.kind} × ${p.count}`);
+					if (p.examples[0]) console.log(colors.dim(`       e.g. ${p.examples[0].substring(0, 70)}`));
+					console.log(`       → ${p.action}`);
+				});
 			}
 
 			if (reverseReport) {
@@ -646,6 +956,8 @@ checkCmd
 				}
 			}
 
+			if (retestSummary) printRetestSummary(retestSummary);
+
 			let scanDiff: ScanDiff | null = null;
 			if (options.compare) {
 				scanDiff = runScanDiff(options.compare, results);
@@ -672,8 +984,9 @@ checkCmd
 				}
 			}
 
-			if (options.failOnBypass && (bypassed.length > 0 || uaBypasses.length > 0 || ipBypasses.length > 0)) {
+			if (options.failOnBypass && (bypassed.length > 0 || uaBypasses.length > 0 || ipBypasses.length > 0 || openRedirects.length > 0)) {
 				const parts = [];
+				if (openRedirects.length > 0) parts.push(`${openRedirects.length} open redirect(s)`);
 				if (bypassed.length > 0) parts.push(`${bypassed.length} bypass(es)`);
 				if (uaBypasses.length > 0) parts.push(`${uaBypasses.length} User-Agent allow-list bypass(es)`);
 				if (ipBypasses.length > 0) parts.push(`${ipBypasses.length} Trusted IP header allow-list bypass(es)`);
@@ -714,8 +1027,9 @@ batchCmd
 	.option('--padding <size>', 'Enable WAF inspection buffer padding evasion (e.g. 8kb, 16kb, 64kb, 128kb)')
 	.option('--concurrency <number>', 'Number of concurrent URLs to test', '3')
 	.option('--json', 'Output results in JSON format')
-	.option('-f, --format <format>', 'Output format for report: json, csv, html, markdown')
+	.option('-f, --format <format>', 'Output format for report: json, csv, html, markdown, sarif (one SARIF run per target)')
 	.option('-o, --output <path>', 'File path to save the report to')
+	.option('--sarif-output <path>', 'File path to save a SARIF report to (one run per target, for GitHub Code Scanning)')
 	.option('--markdown-output <path>', 'File path to save Markdown report to')
 	.option('--html-output <path>', 'File path to save HTML report to')
 	.option('--threshold <percent>', 'Minimum average protection score percentage required across all targets')
@@ -784,6 +1098,7 @@ batchCmd
 							console.log(`[${++completed}/${totalValidUrls}] Scanning ${redactUrl(url)}...`);
 						}
 
+						const startTimeUtc = new Date().toISOString();
 						const res = await handleApiCheckFiltered(
 							url,
 							0,
@@ -812,7 +1127,10 @@ batchCmd
 							total: res.length,
 							blocked: blocked.length,
 							bypassed: bypassed.length,
-							bypassRate: res.length ? Math.round(bypassed.length / res.length * 100) : 0
+							bypassRate: res.length ? Math.round(bypassed.length / res.length * 100) : 0,
+							results: res,
+							startTimeUtc,
+							endTimeUtc: new Date().toISOString(),
 						});
 					} catch (err: any) {
 						if (!options.json && !isQuiet) {
@@ -831,7 +1149,7 @@ batchCmd
 			await Promise.all(workers);
 
 			if (options.json) {
-				console.log(JSON.stringify(batchResults, null, 2));
+				console.log(JSON.stringify(toBatchSummaries(batchResults), null, 2));
 				return;
 			}
 
@@ -856,6 +1174,15 @@ batchCmd
 					console.log(colors.green(`Batch report saved to ${options.output} (${format.toUpperCase()})`));
 				} catch (err: any) {
 					console.error(colors.red(`Error writing batch report: ${err.message}`));
+				}
+			}
+
+			if (options.sarifOutput) {
+				try {
+					writeReport(options.sarifOutput, 'sarif', 'batch', file, batchResults);
+					console.log(colors.green(`Batch SARIF report saved to ${options.sarifOutput}`));
+				} catch (err: any) {
+					console.error(colors.red(`Error writing SARIF report: ${err.message}`));
 				}
 			}
 
